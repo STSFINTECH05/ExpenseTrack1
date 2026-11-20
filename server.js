@@ -3,6 +3,7 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
+const { rateLimit } = require('express-rate-limit');
 const pool = require('./db');
 
 const { sessionMiddleware } = require('./config/session');
@@ -78,7 +79,7 @@ const COMPANY_NAME = 'STS FINTECH PRIVATE LIMITED';
 
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Trust reverse proxy (e.g. Render, Heroku) so Secure cookies and protocol detection work correctly
+// Trust reverse proxy (Render, Heroku, Cloudflare) so client IP, Secure cookies and protocol detection work correctly
 app.set('trust proxy', 1);
 
 // Frontend origin allowlist configuration
@@ -93,13 +94,13 @@ const configuredOrigins = (
   .filter(Boolean);
 
 const defaultAllowedOrigins = [
+  'https://expense-track-seven-smoky.vercel.app',
   'http://localhost:5173',
   'http://localhost:5174',
   'http://localhost:3000',
   'http://127.0.0.1:5173',
   'http://127.0.0.1:5174',
   'http://127.0.0.1:3000',
-  'https://expense-track-seven-smoky.vercel.app',
 ];
 
 const allowedOrigins = Array.from(new Set([...configuredOrigins, ...defaultAllowedOrigins]));
@@ -126,30 +127,49 @@ const corsOptions = {
     if (isOriginAllowed(origin)) {
       return callback(null, true);
     }
-
-    // Return null, false to reject CORS cleanly without throwing a 500 unhandled error
     return callback(null, false);
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: [
     'Content-Type',
+    'Authorization',
     'X-CSRF-Token',
     'X-Company-Name',
     'X-Service',
-    'Authorization',
     'x-user-id',
     'X-User-Id',
     'x-user-email',
     'X-User-Email',
     'x-auth-user-id'
   ],
+  optionsSuccessStatus: 204,
 };
 
-app.use(helmet());
-
+// 1. Register CORS first before ANY other middleware so preflight OPTIONS requests always succeed
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
+
+// 2. Global API rate limiter configured AFTER CORS (skips preflight OPTIONS and generous threshold for SPA page loads)
+const globalApiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 500,
+  skip: (req) => req.method === 'OPTIONS',
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many requests. Please slow down and try again shortly.',
+  },
+});
+app.use('/api', globalApiLimiter);
+
+// 3. Security headers (disable crossOriginResourcePolicy restriction for cross-origin SPA requests)
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+  })
+);
 
 app.use(express.json({ limit: '1mb' }));
 

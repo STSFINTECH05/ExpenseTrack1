@@ -10,7 +10,8 @@ const router = express.Router();
 
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: process.env.NODE_ENV === 'production' ? 10 : 1000,
+  limit: process.env.NODE_ENV === 'production' ? 100 : 1000,
+  skip: (req) => req.method === 'OPTIONS',
   standardHeaders: 'draft-8',
   legacyHeaders: false,
   message: {
@@ -21,7 +22,8 @@ const loginLimiter = rateLimit({
 
 const registerLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
-  limit: process.env.NODE_ENV === 'production' ? 5 : 1000,
+  limit: process.env.NODE_ENV === 'production' ? 50 : 1000,
+  skip: (req) => req.method === 'OPTIONS',
   standardHeaders: 'draft-8',
   legacyHeaders: false,
 });

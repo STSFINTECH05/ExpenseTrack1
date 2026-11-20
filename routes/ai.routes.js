@@ -30,7 +30,8 @@ const {
 // Rate limiting for conversational AI requests
 const chatLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 30,
+  max: 60,
+  skip: (req) => req.method === 'OPTIONS',
   message: {
     success: false,
     message: 'Too many chat requests. Please slow down and try again shortly.',
