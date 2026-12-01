@@ -12,6 +12,7 @@ const authenticate = require('./middleware/authenticate');
 const authRoutes = require('./routes/auth.routes');
 const splitsRoutes = require('./routes/splits.routes');
 const aiRoutes = require('./routes/ai.routes');
+const aiMicroserviceRoutes = require('./routes/aiMicroservice.routes');
 
 const isDatabaseConfigured = Boolean(process.env.DATABASE_URL);
 
@@ -204,6 +205,9 @@ app.use('/api/auth', authRoutes);
 
 // Split & Collect persistent group APIs
 app.use('/api/splits', splitsRoutes);
+
+// AI Microservice internal proxy / connectivity APIs
+app.use('/api/ai/microservice', aiMicroserviceRoutes);
 
 // Financial Intelligence & Analytics APIs
 app.use('/api/ai', aiRoutes);

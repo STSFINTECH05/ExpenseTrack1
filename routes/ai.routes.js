@@ -26,6 +26,16 @@ const {
   checkAiHealth,
   checkLocalAiHealth,
 } = require('../services/aiProvider.service');
+const {
+  preparePendingAction,
+  confirmPendingAction,
+  cancelPendingAction,
+  getPendingAction,
+} = require('../services/actionExecution.service');
+const {
+  getRecentSpendingVariance,
+  DISCLAIMER_TEXT: ANOMALY_DISCLAIMER_TEXT,
+} = require('../services/personalAnomaly.service');
 
 // Rate limiting for conversational AI requests
 const chatLimiter = rateLimit({
@@ -177,6 +187,136 @@ router.get('/comparison/yearly', async (req, res) => {
 });
 
 /**
+ * GET /api/ai/recurring-expenses
+ * Deterministic detection of recurring expenses (weekly, monthly, quarterly, yearly)
+ * Supports optional query params: ?lookbackDays=365&tolerancePct=5.0
+ */
+router.get('/recurring-expenses', async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { lookbackDays, tolerancePct } = req.query;
+
+    const options = {};
+    if (lookbackDays) {
+      const parsedDays = parseInt(lookbackDays, 10);
+      if (!Number.isNaN(parsedDays) && parsedDays > 0) {
+        options.lookbackDays = parsedDays;
+      }
+    }
+    if (tolerancePct) {
+      const parsedTol = parseFloat(tolerancePct);
+      if (!Number.isNaN(parsedTol) && parsedTol > 0) {
+        options.amountTolerancePct = parsedTol;
+      }
+    }
+
+    const { detectRecurringExpenses } = require('../services/recurringExpense.service');
+    const result = await detectRecurringExpenses(userId, options);
+
+    return res.status(200).json({
+      success: true,
+      currency: 'INR',
+      data: result,
+    });
+  } catch (err) {
+    console.error('[STS FINTECH AI] Recurring expenses error:', err.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to analyze recurring expenses.',
+      error: err.message,
+    });
+  }
+});
+
+/**
+ * GET /api/ai/spending-anomalies
+ * Deterministic personal spending variance detection
+ * Supports query params: ?lookbackDays=30&limit=10
+ */
+router.get('/spending-anomalies', async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { lookbackDays, limit } = req.query;
+
+    const options = {};
+    if (lookbackDays !== undefined && lookbackDays !== null && lookbackDays !== '') {
+      const parsedDays = parseInt(lookbackDays, 10);
+      if (!Number.isNaN(parsedDays) && parsedDays > 0) {
+        options.lookbackDays = Math.min(Math.max(1, parsedDays), 365);
+      }
+    }
+    if (limit !== undefined && limit !== null && limit !== '') {
+      const parsedLimit = parseInt(limit, 10);
+      if (!Number.isNaN(parsedLimit) && parsedLimit > 0) {
+        options.limit = Math.min(Math.max(1, parsedLimit), 50);
+      }
+    }
+
+    const varianceData = await getRecentSpendingVariance(userId, options);
+
+    // Sanitize results to ensure strict privacy:
+    // Strip any internal userId, user_id, wallet IDs, raw historical records, or sensitive descriptions
+    const sanitizedResults = (varianceData.evaluations || []).map((item) => {
+      const txRef = item.transactionReference
+        ? {
+            id: item.transactionReference.id,
+            name: item.transactionReference.name,
+            date: item.transactionReference.date,
+            amount: item.transactionReference.amount,
+            category: item.transactionReference.category,
+            type: item.transactionReference.type,
+          }
+        : null;
+
+      const sanitized = {
+        screeningType: item.screeningType,
+        status: item.status,
+        transactionReference: txRef,
+        historicalSummary: item.historicalSummary ? { ...item.historicalSummary } : null,
+        thresholds: item.thresholds ? { ...item.thresholds } : null,
+        recurringExemption: item.recurringExemption
+          ? {
+              isRecurringExempt: item.recurringExemption.isRecurringExempt,
+              exemptionReason: item.recurringExemption.exemptionReason,
+              matchedCommitment: item.recurringExemption.matchedCommitment,
+            }
+          : null,
+        incomeObservation: item.incomeObservation ? { ...item.incomeObservation } : null,
+        explanation: item.explanation,
+        disclaimer: item.disclaimer || ANOMALY_DISCLAIMER_TEXT,
+      };
+
+      if (item.limitations) {
+        sanitized.limitations = item.limitations;
+      }
+
+      return sanitized;
+    });
+
+    return res.status(200).json({
+      success: true,
+      currency: 'INR',
+      data: {
+        screeningType: 'DETERMINISTIC_STATISTICAL_VARIANCE',
+        dateRange: varianceData.dateRange,
+        screenedTransactionsCount: varianceData.screenedTransactionsCount,
+        summary: varianceData.summary,
+        results: sanitizedResults,
+        evaluations: sanitizedResults,
+        advisoryDisclaimer: varianceData.disclaimer || ANOMALY_DISCLAIMER_TEXT,
+      },
+    });
+  } catch (err) {
+    console.error('[STS FINTECH AI] Spending anomalies error:', err.message);
+    return res.status(500).json({
+      success: false,
+      error: 'SPENDING_VARIANCE_ERROR',
+      message: 'Failed to screen spending variances.',
+    });
+  }
+});
+
+/**
  * POST /api/ai/chat
  * Multi-turn conversational financial advisory endpoint
  * Body: { message, language, conversationId }
@@ -214,7 +354,11 @@ router.post('/chat', chatLimiter, async (req, res) => {
         return res.status(429).json({
           success: false,
           error: 'AI_RATE_LIMIT_REACHED',
-          message: 'The AI assistant has reached its current usage limit. Please try again later.',
+          message:
+            result.message ||
+            'The AI assistant has reached its current usage limit. Please try again later.',
+          fallbackAttempted: Boolean(result.fallbackAttempted),
+          fallbackError: result.fallbackError || null,
         });
       }
 
@@ -224,10 +368,12 @@ router.post('/chat', chatLimiter, async (req, res) => {
         'LOCAL_AI_UNAVAILABLE',
         'MODEL_NOT_INSTALLED',
         'MODEL_UNAVAILABLE',
+        'MODEL_TOOLS_UNSUPPORTED',
         'INVALID_GROQ_API_KEY',
         'GROQ_ACCESS_FORBIDDEN',
         'GROQ_TIMEOUT',
         'GROQ_UNREACHABLE',
+        'GROQ_UNAVAILABLE',
         'AI_INFERENCE_ERROR',
       ].includes(result.error);
 
@@ -333,6 +479,138 @@ router.get('/conversations/:id/messages', async (req, res) => {
       success: false,
       message: 'Failed to retrieve conversation messages.',
       error: err.message,
+    });
+  }
+});
+
+/**
+ * POST /api/ai/actions/prepare
+ * Prepares and validates a pending financial transaction proposal
+ * Body: { actionProposal, conversationId, originalRecord }
+ */
+router.post('/actions/prepare', async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { actionProposal, conversationId, originalRecord } = req.body || {};
+
+    if (!actionProposal) {
+      return res.status(400).json({
+        success: false,
+        error: 'MISSING_PROPOSAL',
+        message: 'Request body must include actionProposal object.',
+      });
+    }
+
+    const pendingAction = await preparePendingAction({
+      userId,
+      conversationId,
+      actionProposal,
+      originalRecord,
+    });
+
+    return res.status(201).json({
+      success: true,
+      data: pendingAction,
+    });
+  } catch (err) {
+    console.error('[STS FINTECH AI] Action prepare error:', err.message);
+    const status = err.status || (err.code ? 400 : 500);
+    return res.status(status).json({
+      success: false,
+      error: err.code || 'ACTION_PREPARE_ERROR',
+      message: err.message || 'Failed to prepare pending action.',
+    });
+  }
+});
+
+/**
+ * POST /api/ai/actions/confirm
+ * Explicitly confirms and executes a pending financial transaction proposal
+ * Body: { actionId }
+ */
+router.post('/actions/confirm', async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { actionId, action_id } = req.body || {};
+    const targetActionId = actionId || action_id;
+
+    if (!targetActionId) {
+      return res.status(400).json({
+        success: false,
+        error: 'MISSING_ACTION_ID',
+        message: 'Action ID is required to confirm execution.',
+      });
+    }
+
+    const result = await confirmPendingAction(userId, targetActionId);
+
+    return res.status(200).json(result);
+  } catch (err) {
+    console.error('[STS FINTECH AI] Action confirm error:', err.message);
+    const status = err.status || 500;
+    return res.status(status).json({
+      success: false,
+      error: err.code || 'ACTION_CONFIRM_ERROR',
+      message: err.message || 'Failed to execute confirmed action.',
+    });
+  }
+});
+
+/**
+ * POST /api/ai/actions/cancel
+ * Cancels a pending financial transaction proposal
+ * Body: { actionId }
+ */
+router.post('/actions/cancel', async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { actionId, action_id } = req.body || {};
+    const targetActionId = actionId || action_id;
+
+    if (!targetActionId) {
+      return res.status(400).json({
+        success: false,
+        error: 'MISSING_ACTION_ID',
+        message: 'Action ID is required to cancel proposal.',
+      });
+    }
+
+    const result = await cancelPendingAction(userId, targetActionId);
+
+    return res.status(200).json(result);
+  } catch (err) {
+    console.error('[STS FINTECH AI] Action cancel error:', err.message);
+    const status = err.status || 500;
+    return res.status(status).json({
+      success: false,
+      error: err.code || 'ACTION_CANCEL_ERROR',
+      message: err.message || 'Failed to cancel action proposal.',
+    });
+  }
+});
+
+/**
+ * GET /api/ai/actions/:id
+ * Retrieves details and status of a pending action
+ */
+router.get('/actions/:id', async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { id } = req.params;
+
+    const action = await getPendingAction(userId, id);
+
+    return res.status(200).json({
+      success: true,
+      data: action,
+    });
+  } catch (err) {
+    console.error('[STS FINTECH AI] Get action error:', err.message);
+    const status = err.status || 500;
+    return res.status(status).json({
+      success: false,
+      error: err.code || 'GET_ACTION_ERROR',
+      message: err.message || 'Failed to retrieve action details.',
     });
   }
 });

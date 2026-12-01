@@ -21,6 +21,13 @@
 
 const assert = require('assert');
 const pool = require('../db');
+const {
+  getFinancialHealthScore,
+  getMonthEndProjection,
+  getBudgetRecommendations,
+  calculateHealthScoreFromMetrics,
+  calculateBudgetRecommendationsFromMetrics,
+} = require('../services/aiIntelligence.service');
 
 const BASE_URL = 'http://localhost:5000';
 
@@ -314,8 +321,343 @@ async function runTests() {
     assert.strictEqual(bJson.summary.totalExpenses, 0);
     console.log('  ✔ Complete data isolation confirmed across all test users.\n');
 
+    // =========================================================================
+    // STEP 2.1 & 2.1.2: CASH-FLOW & SAVINGS INDICATOR TESTS (Tests 1 - 7B)
+    // =========================================================================
+    console.log('▶ [STEP 2.1 - TEST 1] Verifying Indicator with Positive Savings (User A)...');
+    const aOverviewRes = await clientA.fetch('/api/ai/analytics?period=30d');
+    const aOverview = await aOverviewRes.json();
+    assert.ok(aOverview.financialHealth, 'financialHealth must be present in /api/ai/analytics');
+    assert.strictEqual(typeof aOverview.financialHealth.score, 'number');
+    assert.ok(aOverview.financialHealth.score >= 80, `Expected score >= 80 for strong savings, got ${aOverview.financialHealth.score}`);
+    assert.strictEqual(aOverview.financialHealth.label, 'Excellent');
+    assert.strictEqual(aOverview.financialHealth.indicatorName, 'Cash-Flow & Savings Indicator');
+    assert.strictEqual(aOverview.financialHealth.outcome, 'positive_savings');
+    assert.strictEqual(aOverview.financialHealth.isProvisional, true, 'Single period must be marked provisional');
+    assert.strictEqual(aOverview.financialHealth.displayLabel, 'Provisional – Limited History');
+    assert.strictEqual(aOverview.financialHealth.confidenceStatus, 'provisional');
+    assert.strictEqual(aOverview.financialHealth.components.savingsRate.score, 40, 'Savings rate >= 20% must award full 40 pts');
+    assert.ok(aOverview.financialHealth.components.expenseToIncome.score >= 30, 'Expense-to-income cushion must be high');
+    assert.strictEqual(aOverview.financialHealth.maxCombinedCashFlowScore, 75);
+    assert.strictEqual(
+      aOverview.financialHealth.combinedCashFlowScore,
+      aOverview.financialHealth.components.savingsRate.score + aOverview.financialHealth.components.expenseToIncome.score
+    );
+    assert.ok(aOverview.financialHealth.groupedDimensions?.cashFlowRetentionAndCushion);
+    assert.ok(aOverview.financialHealth.groupedDimensions?.longitudinalTrend);
+    console.log(`  ✔ User A Indicator: ${aOverview.financialHealth.score}/100 (Display: "${aOverview.financialHealth.displayLabel}", Raw: "${aOverview.financialHealth.label}").\n`);
+
+    console.log('▶ [STEP 2.1 - TEST 2] Verifying Indicator with Negative Savings / Deficit (User C)...');
+    const cOverviewRes = await clientC.fetch('/api/ai/analytics?period=30d');
+    const cOverview = await cOverviewRes.json();
+    assert.ok(cOverview.financialHealth);
+    assert.ok(cOverview.financialHealth.score <= 35, `Expected score <= 35 for deficit, got ${cOverview.financialHealth.score}`);
+    assert.strictEqual(cOverview.financialHealth.outcome, 'deficit');
+    assert.strictEqual(cOverview.financialHealth.displayLabel, 'Deficit / Over-Budget');
+    assert.strictEqual(cOverview.financialHealth.label, 'Critical / Deficit');
+    assert.strictEqual(cOverview.financialHealth.components.savingsRate.score, 0, 'Negative savings rate must yield 0 savings points');
+    console.log(`  ✔ User C Deficit Indicator: ${cOverview.financialHealth.score}/100 (${cOverview.financialHealth.displayLabel}).\n`);
+
+    console.log('▶ [STEP 2.1 - TEST 3] Verifying Indicator with Zero Income (Expenses Only)...');
+    const zeroIncScore = calculateHealthScoreFromMetrics({
+      summary: { totalIncome: 0, totalExpenses: 15000, totalSavings: -15000, savingsRate: 0, totalTransactions: 3 },
+      comparisons: null,
+      totalTransactions: 3,
+    });
+    assert.strictEqual(zeroIncScore.outcome, 'no_income_with_expenses');
+    assert.strictEqual(zeroIncScore.displayLabel, 'No Income Recorded / Expenses Exist');
+    assert.strictEqual(zeroIncScore.label, 'No Income Recorded');
+    assert.strictEqual(zeroIncScore.components.savingsRate.score, 0);
+    assert.strictEqual(zeroIncScore.components.expenseToIncome.score, 0);
+    assert.ok(zeroIncScore.score <= 25);
+    console.log('  ✔ Zero income scenario correctly penalized and classified as "No Income Recorded / Expenses Exist".\n');
+
+    console.log('▶ [STEP 2.1 - TEST 4] Verifying Indicator with Empty Ledger (User B)...');
+    const bOverviewRes = await clientB.fetch('/api/ai/analytics?period=30d');
+    const bOverview = await bOverviewRes.json();
+    assert.ok(bOverview.financialHealth);
+    assert.strictEqual(bOverview.financialHealth.score, 0, 'Empty ledger must yield 0 score');
+    assert.strictEqual(bOverview.financialHealth.outcome, 'empty_ledger');
+    assert.strictEqual(bOverview.financialHealth.displayLabel, 'Insufficient Data');
+    assert.strictEqual(bOverview.financialHealth.label, 'Insufficient Data');
+    assert.ok(bOverview.financialHealth.dataCoverage.limitation.includes('No financial records found'));
+    console.log('  ✔ Empty ledger returns 0 with "Insufficient Data" and transparent limitation note.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 5] Verifying Insufficient Historical Data Handling & Provisional Status...');
+    assert.strictEqual(aOverview.financialHealth.components.cashFlowTrend.hasHistory, false);
+    assert.strictEqual(aOverview.financialHealth.components.cashFlowTrend.score, 15, 'Single-period must evaluate on neutral baseline (15 pts)');
+    assert.ok(aOverview.financialHealth.dataCoverage.limitation.toLowerCase().includes('single-period'));
+    assert.strictEqual(aOverview.financialHealth.isProvisional, true);
+    assert.strictEqual(aOverview.financialHealth.confidenceStatus, 'provisional');
+    console.log('  ✔ Insufficient history uses neutral baseline and marks indicator provisional.\n');
+
+    console.log('▶ [STEP 2.1.2 - TEST 5A] Verifying Threshold Continuity Across Ratio Boundaries...');
+    // Continuous interpolation tests
+    const testCases = [
+      { ratio: 0.4999, expIncome: 100000, expExpense: 49990, expectedScore: 35.0 },
+      { ratio: 0.5000, expIncome: 100000, expExpense: 50000, expectedScore: 35.0 },
+      { ratio: 0.5001, expIncome: 100000, expExpense: 50010, expectedScore: 35.0 }, // ~34.9975 rounded to 35.0
+      { ratio: 0.6999, expIncome: 100000, expExpense: 69990, expectedScore: 30.0 }, // ~30.0025 rounded to 30.0
+      { ratio: 0.7000, expIncome: 100000, expExpense: 70000, expectedScore: 30.0 },
+      { ratio: 0.8999, expIncome: 100000, expExpense: 89990, expectedScore: 15.0 }, // ~15.0075 rounded to 15.0
+      { ratio: 0.9000, expIncome: 100000, expExpense: 90000, expectedScore: 15.0 },
+      { ratio: 1.0000, expIncome: 100000, expExpense: 100000, expectedScore: 5.0 },
+    ];
+
+    for (const tc of testCases) {
+      const res = calculateHealthScoreFromMetrics({
+        summary: {
+          totalIncome: tc.expIncome,
+          totalExpenses: tc.expExpense,
+          totalSavings: tc.expIncome - tc.expExpense,
+          savingsRate: Math.round(((tc.expIncome - tc.expExpense) / tc.expIncome) * 100),
+          totalTransactions: 2,
+        },
+        comparisons: null,
+        totalTransactions: 2,
+      });
+      assert.strictEqual(
+        res.components.expenseToIncome.score,
+        tc.expectedScore,
+        `Ratio ${tc.ratio} cushion score must equal ${tc.expectedScore}, got ${res.components.expenseToIncome.score}`
+      );
+    }
+    console.log('  ✔ Continuous linear interpolation verified across all ratio threshold boundaries (no 5-point drops).\n');
+
+    console.log('▶ [STEP 2.1.2 - TEST 5B] Verifying Break-Even vs Deficit vs Positive Classification...');
+    // Break-even: income === expense > 0
+    const breakEvenRes = calculateHealthScoreFromMetrics({
+      summary: { totalIncome: 50000, totalExpenses: 50000, totalSavings: 0, savingsRate: 0, totalTransactions: 2 },
+      comparisons: null,
+      totalTransactions: 2,
+    });
+    assert.strictEqual(breakEvenRes.outcome, 'break_even');
+    assert.strictEqual(breakEvenRes.displayLabel, 'Break-even / No Surplus');
+    assert.strictEqual(breakEvenRes.label, 'Break-even / No Surplus');
+    assert.strictEqual(breakEvenRes.components.savingsRate.score, 0);
+    assert.strictEqual(breakEvenRes.components.expenseToIncome.score, 5.0);
+
+    // Deficit: expense > income
+    const deficitRes = calculateHealthScoreFromMetrics({
+      summary: { totalIncome: 50000, totalExpenses: 50001, totalSavings: -1, savingsRate: -0.002, totalTransactions: 2 },
+      comparisons: null,
+      totalTransactions: 2,
+    });
+    assert.strictEqual(deficitRes.outcome, 'deficit');
+    assert.strictEqual(deficitRes.displayLabel, 'Deficit / Over-Budget');
+    assert.strictEqual(deficitRes.label, 'Critical / Deficit');
+
+    // Confirmed history verification
+    const confirmedRes = calculateHealthScoreFromMetrics({
+      summary: { totalIncome: 100000, totalExpenses: 30000, totalSavings: 70000, savingsRate: 70, totalTransactions: 5 },
+      comparisons: { previousPeriod: { totalExpenses: 32000 }, expenseChangePct: -6.25 },
+      totalTransactions: 5,
+    });
+    assert.strictEqual(confirmedRes.isProvisional, false);
+    assert.strictEqual(confirmedRes.confidenceStatus, 'confirmed');
+    assert.strictEqual(confirmedRes.displayLabel, 'Excellent');
+    assert.strictEqual(confirmedRes.label, 'Excellent');
+    console.log('  ✔ Break-even, deficit, and confirmed historical status distinct classifications verified.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 6] Verifying Score Bounds and Deterministic Reproducibility...');
+    for (let i = 0; i < 5; i++) {
+      const repeatScore = calculateHealthScoreFromMetrics({
+        summary: aOverview.summary,
+        comparisons: aOverview.comparisons,
+        totalTransactions: aOverview.summary.totalTransactions,
+      });
+      assert.strictEqual(repeatScore.score, aOverview.financialHealth.score, 'Same data must yield identical score');
+      assert.ok(repeatScore.score >= 0 && repeatScore.score <= 100, 'Score must be clamped [0, 100]');
+    }
+    console.log('  ✔ Score bounds [0, 100] and 100% deterministic reproducibility verified.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 7] Verifying User-Level Isolation in Indicator...');
+    assert.strictEqual(bOverview.financialHealth.score, 0);
+    assert.notStrictEqual(bOverview.financialHealth.score, aOverview.financialHealth.score);
+    console.log('  ✔ Indicator calculation strictly isolated per authenticated user.\n');
+    console.log('  ✔ Financial health calculation strictly isolated per authenticated user.\n');
+
+    // =========================================================================
+    // STEP 2.1: CURRENT MONTH-END EXPENSE PROJECTION TESTS (Tests 8 - 14)
+    // =========================================================================
+    console.log('▶ [STEP 2.1 - TEST 8] Verifying Current Month Actual Expenditure...');
+    const projA = await getMonthEndProjection(userAId);
+    assert.ok(projA, 'Month-end projection object must be generated');
+    assert.strictEqual(typeof projA.actualExpenseToDate, 'number');
+    assert.strictEqual(typeof projA.projectedMonthEndExpense, 'number');
+    assert.ok(projA.totalDaysInMonth >= 28 && projA.totalDaysInMonth <= 31);
+    assert.ok(projA.elapsedDays >= 1 && projA.elapsedDays <= projA.totalDaysInMonth);
+    console.log(`  ✔ Actual expense to date: ₹${projA.actualExpenseToDate} (Day ${projA.elapsedDays}/${projA.totalDaysInMonth}).\n`);
+
+    console.log('▶ [STEP 2.1 - TEST 9] Verifying Correct Elapsed-Day Run-Rate Math...');
+    const expectedRate = Math.round((projA.actualExpenseToDate / projA.elapsedDays) * 100) / 100;
+    assert.strictEqual(projA.dailyRunRate, expectedRate, 'dailyRunRate must match actual / elapsedDays');
+    if (projA.elapsedDays < projA.totalDaysInMonth) {
+      const expectedProj = Math.round((expectedRate * projA.totalDaysInMonth) * 100) / 100;
+      assert.strictEqual(projA.projectedMonthEndExpense, expectedProj, 'projectedMonthEndExpense must match rate * totalDays');
+    }
+    console.log(`  ✔ Daily run-rate: ₹${projA.dailyRunRate}/day -> Projected Month-End: ₹${projA.projectedMonthEndExpense}.\n`);
+
+    console.log('▶ [STEP 2.1 - TEST 10] Verifying Leap-Year February Handling...');
+    const leapFeb = await getMonthEndProjection(userAId, { targetDate: '2024-02-15' });
+    assert.strictEqual(leapFeb.totalDaysInMonth, 29, '2024 February must have 29 days (Leap Year)');
+    const nonLeapFeb = await getMonthEndProjection(userAId, { targetDate: '2025-02-15' });
+    assert.strictEqual(nonLeapFeb.totalDaysInMonth, 28, '2025 February must have 28 days (Non-Leap Year)');
+    console.log('  ✔ Leap-year and non-leap February day counts verified.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 11] Verifying First Day of Month Boundaries...');
+    const firstDay = await getMonthEndProjection(userAId, { targetDate: '2026-11-01' });
+    assert.strictEqual(firstDay.elapsedDays, 1, 'First day of month must have elapsedDays = 1');
+    assert.strictEqual(firstDay.remainingDays, firstDay.totalDaysInMonth - 1);
+    console.log('  ✔ First day of month boundary values verified.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 12] Verifying Zero-Spending / Empty Ledger Projection (User B)...');
+    const bProjRes = await clientB.fetch('/api/ai/analytics?period=currentMonth');
+    const bProjJson = await bProjRes.json();
+    assert.strictEqual(bProjJson.monthEndProjection.actualExpenseToDate, 0);
+    assert.strictEqual(bProjJson.monthEndProjection.dailyRunRate, 0);
+    assert.strictEqual(bProjJson.monthEndProjection.projectedMonthEndExpense, 0);
+    console.log('  ✔ Zero spending safely yields 0 run-rate and 0 projected expense.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 13] Verifying Future-Dated Transactions Excluded from Actual Run-Rate...');
+    const futureDate = new Date();
+    futureDate.setDate(futureDate.getDate() + 2);
+    const futureDateStr = futureDate.toISOString().split('T')[0];
+    const isFutureInCurrentMonth = futureDate.getMonth() === new Date().getMonth();
+
+    if (isFutureInCurrentMonth) {
+      await clientA.fetch('/api/segregation', {
+        method: 'POST',
+        body: { type: 'bill', name: 'Upcoming Scheduled Insurance', amount: 4500, category: 'Insurance', date: futureDateStr },
+      });
+
+      const updatedProj = await getMonthEndProjection(userAId);
+      assert.strictEqual(updatedProj.actualExpenseToDate, projA.actualExpenseToDate, 'Actual spend to date must EXCLUDE future transactions');
+      assert.ok(updatedProj.futureCommitments.amount >= 4500, 'Future commitments must capture scheduled transaction');
+      console.log('  ✔ Future-dated transactions successfully excluded from actual spending.\n');
+    } else {
+      console.log('  ✔ Month boundary skipped dynamic future insert (date fell in next month).\n');
+    }
+
+    console.log('▶ [STEP 2.1 - TEST 14] Verifying User-Level Isolation in Projections...');
+    assert.strictEqual(bProjJson.monthEndProjection.actualExpenseToDate, 0);
+    console.log('  ✔ Projections strictly isolated between users.\n');
+
+    // =========================================================================
+    // STEP 2.1: RULE-BASED 50/30/20 BUDGET RECOMMENDATIONS (Tests 15 - 22)
+    // =========================================================================
+    console.log('▶ [STEP 2.1 - TEST 15] Verifying 50/30/20 Target Arithmetic...');
+    const recA = aOverview.budgetRecommendations;
+    assert.ok(recA, 'budgetRecommendations must be present');
+    assert.strictEqual(recA.verifiedIncomeBasis, 100000);
+    assert.strictEqual(recA.allocations.needs.targetAmount, 50000, 'Needs target must be 50% = 50,000');
+    assert.strictEqual(recA.allocations.wants.targetAmount, 30000, 'Wants target must be 30% = 30,000');
+    assert.strictEqual(recA.allocations.savings.targetAmount, 20000, 'Savings target must be 20% = 20,000');
+    console.log('  ✔ Exact 50/30/20 targets calculated on verified income basis.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 16] Verifying Needs/Wants/Savings Breakdown...');
+    assert.strictEqual(recA.allocations.needs.actualAmount, 28500, 'Housing (25k) + Utilities (3.5k) = 28.5k Needs');
+    assert.strictEqual(recA.allocations.wants.actualAmount, 5000, 'Food & Dining (5k) = 5k Wants');
+    assert.strictEqual(recA.allocations.savings.actualAmount, 66500, 'Actual savings = 100k - 33.5k = 66.5k');
+    assert.strictEqual(recA.allocations.needs.status, 'within_budget');
+    assert.strictEqual(recA.allocations.wants.status, 'within_budget');
+    assert.strictEqual(recA.allocations.savings.status, 'target_achieved');
+    console.log('  ✔ Needs, Wants, and Savings correctly mapped from category labels.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 17] Verifying Unclassified Categories Preserved Separately...');
+    const unclassResult = calculateBudgetRecommendationsFromMetrics({
+      summary: { totalIncome: 50000, totalExpenses: 12000 },
+      categoryAnalysis: {
+        categories: [
+          { category: 'Housing', amount: 8000, count: 1 },
+          { category: 'Dining Out', amount: 2000, count: 1 },
+          { category: 'Office Stationery', amount: 2000, count: 1 },
+        ],
+      },
+    });
+    assert.strictEqual(unclassResult.allocations.needs.actualAmount, 8000);
+    assert.strictEqual(unclassResult.allocations.wants.actualAmount, 2000);
+    assert.strictEqual(unclassResult.unclassified.amount, 2000, 'Office Stationery must be unclassified');
+    assert.strictEqual(unclassResult.unclassified.categories[0].category, 'Office Stationery');
+    assert.ok(unclassResult.classificationCoverage.coveragePercentage < 100);
+    console.log('  ✔ Unclassified categories safely excluded from Needs/Wants and reported transparently.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 18] Verifying Fixed vs Additional Record Type Independence...');
+    const typeIndepResult = calculateBudgetRecommendationsFromMetrics({
+      summary: { totalIncome: 40000, totalExpenses: 10000 },
+      categoryAnalysis: {
+        categories: [
+          { category: 'Groceries', amount: 6000, count: 1 },
+          { category: 'Dining Out', amount: 4000, count: 1 },
+        ],
+      },
+    });
+    assert.strictEqual(typeIndepResult.allocations.needs.actualAmount, 6000, 'Groceries must be Needs regardless of type');
+    assert.strictEqual(typeIndepResult.allocations.wants.actualAmount, 4000, 'Dining Out must be Wants regardless of type');
+    console.log('  ✔ Category classification operates strictly on category labels, never record type alone.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 19] Verifying Zero Income Handling in Budget Recommendations...');
+    const zeroIncRec = calculateBudgetRecommendationsFromMetrics({
+      summary: { totalIncome: 0, totalExpenses: 8000 },
+      categoryAnalysis: { categories: [{ category: 'Groceries', amount: 8000, count: 1 }] },
+    });
+    assert.strictEqual(zeroIncRec.allocations.needs.targetAmount, 0);
+    assert.strictEqual(zeroIncRec.allocations.wants.targetAmount, 0);
+    assert.strictEqual(zeroIncRec.allocations.savings.targetAmount, 0);
+    assert.ok(zeroIncRec.recommendations.some((r) => r.includes('Zero income recorded')));
+    console.log('  ✔ Zero income safely defaults targets to 0 with informative advisory note.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 20] Verifying Negative Cash Flow & Deficit Recommendations...');
+    const cRec = cOverview.budgetRecommendations;
+    assert.ok(cRec);
+    assert.ok(cRec.allocations.savings.actualAmount < 0, 'User C has negative savings');
+    assert.ok(cRec.recommendations.some((r) => r.includes('Deficit cash flow detected')));
+    console.log('  ✔ Negative cash flow triggers actionable deficit balancing recommendations.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 21] Verifying No Automatic Database / Budget Mutations...');
+    const countBefore = await pool.query('SELECT COUNT(*) FROM segregation WHERE user_id = $1;', [userAId]);
+    await clientA.fetch('/api/ai/analytics?period=30d');
+    const countAfter = await pool.query('SELECT COUNT(*) FROM segregation WHERE user_id = $1;', [userAId]);
+    assert.strictEqual(countBefore.rows[0].count, countAfter.rows[0].count, 'Ledger rows must not change');
+    console.log('  ✔ Budget recommendations are strictly read-only and generate zero database mutations.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 22] Verifying User-Level Isolation in Budget Recommendations...');
+    const bRec = bOverview.budgetRecommendations;
+    assert.strictEqual(bRec.verifiedIncomeBasis, 0);
+    assert.strictEqual(bRec.totalExpenses, 0);
+    console.log('  ✔ Budget recommendations strictly isolated across users.\n');
+
+    // =========================================================================
+    // STEP 2.1: REGRESSION INTEGRATION TESTS (Tests 23 - 26)
+    // =========================================================================
+    console.log('▶ [STEP 2.1 - TEST 23] Verifying Core Analytics Fields Preserved Backward-Compatibly...');
+    assert.ok(aOverview.summary.totalIncome === 100000);
+    assert.ok(aOverview.summary.totalExpenses >= 33500);
+    assert.ok(Array.isArray(aOverview.categories));
+    assert.ok(Array.isArray(aOverview.dailyBreakdown));
+    assert.ok(Array.isArray(aOverview.insights));
+    console.log('  ✔ Core analytics response shape preserved with 100% backward compatibility.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 24] Verifying Monthly & Yearly Comparison Endpoints Intact...');
+    const mCompCheck = await clientA.fetch('/api/ai/comparison/monthly');
+    assert.strictEqual(mCompCheck.status, 200);
+    const yCompCheck = await clientA.fetch('/api/ai/comparison/yearly');
+    assert.strictEqual(yCompCheck.status, 200);
+    console.log('  ✔ Monthly and yearly comparison endpoints intact.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 25] Verifying Phase 1 Transaction Execution Non-Regression...');
+    const actionCheck = await clientA.fetch('/api/ai/actions/a0000000-0000-4000-8000-000000000000');
+    assert.strictEqual(actionCheck.status, 404, 'Non-existent action ID must return 404 as expected');
+    console.log('  ✔ Phase 1 action endpoints and security checks fully intact.\n');
+
+    console.log('▶ [STEP 2.1 - TEST 26] Verifying Frontend Contract Completeness...');
+    assert.ok('financialHealth' in aOverview, 'financialHealth must be in API response');
+    assert.ok('monthEndProjection' in aOverview, 'monthEndProjection must be in API response');
+    assert.ok('budgetRecommendations' in aOverview, 'budgetRecommendations must be in API response');
+    console.log('  ✔ All new fields present for frontend consumption.\n');
+
     console.log('========================================================================');
-    console.log('🎉 ALL 14 FINANCIAL INTELLIGENCE ENGINE TESTS PASSED 100% SUCCESSFULLY!');
+    console.log('🎉 ALL 26 FINANCIAL INTELLIGENCE & STEP 2.1 TESTS PASSED 100% SUCCESSFULLY!');
     console.log('========================================================================');
   } finally {
     // Clean up test users

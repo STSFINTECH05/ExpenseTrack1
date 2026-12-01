@@ -93,6 +93,38 @@ function minimizeFinancialToolResult(toolName, result) {
     return { error: result.error };
   }
 
+  // Preserve structured intent proposals without data loss
+  if (toolName === 'proposeTransactionIntent' || result.intent) {
+    return {
+      intent: result.intent,
+      record_type: result.record_type,
+      requires_clarification: result.requires_clarification,
+      missing_fields: result.missing_fields,
+      clarification_prompt: result.clarification_prompt,
+      actionProposal: result.actionProposal,
+      target_record: result.target_record,
+      candidates: result.candidates,
+      multiple_matches: result.multiple_matches,
+      message: result.message,
+    };
+  }
+
+  // Preserve sanitized search transaction results
+  if (toolName === 'searchTransactions' || result.transactions) {
+    return {
+      currency: result.currency || 'INR',
+      count: result.count,
+      transactions: (result.transactions || []).map((t) => ({
+        id: t.id,
+        type: t.type,
+        name: t.name,
+        amount: t.amount,
+        date: t.date,
+        category: t.category,
+      })),
+    };
+  }
+
   const minimized = {
     currency: result.currency || 'INR',
     period: result.period || undefined,
@@ -193,6 +225,99 @@ function minimizeFinancialToolResult(toolName, result) {
     if (result.changes) minimized.changes = result.changes;
   }
 
+  if (result.comparisons || result.comparison) {
+    const comp = result.comparisons || result.comparison;
+    minimized.comparisons = {
+      expenseChangePct: comp.expenseChangePct,
+      incomeChangePct: comp.incomeChangePct,
+      savingsChangePct: comp.savingsChangePct,
+      expenseDifference: comp.expenseDifference,
+      incomeDifference: comp.incomeDifference,
+      savingsDifference: comp.savingsDifference,
+      previousPeriod: comp.previousPeriod ? {
+        totalIncome: comp.previousPeriod.totalIncome,
+        totalExpenses: comp.previousPeriod.totalExpenses,
+        totalSavings: comp.previousPeriod.totalSavings,
+      } : undefined,
+    };
+  }
+
+  if (result.financialHealth || toolName === 'getFinancialHealthScore' || toolName === 'get_financial_health_score' || result.indicatorName) {
+    const fh = result.financialHealth || result;
+    minimized.financialHealth = {
+      indicatorName: fh.indicatorName || 'Cash-Flow & Savings Indicator',
+      score: fh.score,
+      label: fh.label,
+      displayLabel: fh.displayLabel,
+      outcome: fh.outcome,
+      isProvisional: fh.isProvisional,
+      confidenceStatus: fh.confidenceStatus,
+      combinedCashFlowScore: fh.combinedCashFlowScore,
+      components: fh.components,
+      summary: fh.summary,
+      disclaimer: fh.disclaimer,
+      dataCoverage: fh.dataCoverage,
+    };
+  }
+
+  if (result.monthEndProjection || toolName === 'getMonthEndProjection' || toolName === 'get_month_end_projection' || result.dailyRunRate !== undefined) {
+    const mp = result.monthEndProjection || result;
+    minimized.monthEndProjection = {
+      month: mp.month,
+      actualExpenseToDate: mp.actualExpenseToDate,
+      dailyRunRate: mp.dailyRunRate,
+      projectedMonthEndExpense: mp.projectedMonthEndExpense,
+      remainingProjectedExpense: mp.remainingProjectedExpense,
+      futureCommitments: mp.futureCommitments,
+      elapsedDays: mp.elapsedDays,
+      totalDaysInMonth: mp.totalDaysInMonth,
+      remainingDays: mp.remainingDays,
+      isReliable: mp.isReliable,
+      assumptions: mp.assumptions,
+    };
+  }
+
+  if (result.budgetRecommendations || toolName === 'getBudgetRecommendations' || toolName === 'get_budget_recommendations' || result.framework) {
+    const br = result.budgetRecommendations || result;
+    minimized.budgetRecommendations = {
+      verifiedIncomeBasis: br.verifiedIncomeBasis,
+      totalExpenses: br.totalExpenses,
+      framework: br.framework || '50/30/20 Rule-Based Advisory Framework',
+      allocations: br.allocations,
+      unclassified: br.unclassified,
+      recommendations: br.recommendations,
+      disclaimer: br.disclaimer,
+    };
+  }
+
+  if (result.recurringExpenses || toolName === 'getRecurringExpenses' || toolName === 'get_recurring_expenses' || result.newlyDetectedRecurring) {
+    minimized.recurringSummary = result.summary || {};
+    minimized.newlyDetectedRecurring = (result.newlyDetectedRecurring || []).map((r) => ({
+      groupName: r.groupName,
+      cadence: r.cadence,
+      representativeAmount: r.representativeAmount,
+      monthlyEquivalent: r.monthlyEquivalent,
+      lastPaymentDate: r.lastPaymentDate,
+      nextExpectedDate: r.nextExpectedDate,
+      occurrencesFound: r.occurrencesFound,
+    }));
+    minimized.declaredCommitments = {
+      fixedExpensesCount: result.declaredCommitments?.fixedExpenses?.length || 0,
+      billsCount: result.declaredCommitments?.bills?.length || 0,
+    };
+    minimized.advisoryDisclaimer = result.advisoryDisclaimer;
+  }
+
+  if (result.topCategories) {
+    minimized.topCategories = result.topCategories;
+  }
+  if (result.increasingCategories) {
+    minimized.increasingCategories = result.increasingCategories;
+  }
+  if (result.decreasingCategories) {
+    minimized.decreasingCategories = result.decreasingCategories;
+  }
+
   return minimized;
 }
 
@@ -270,6 +395,16 @@ async function checkGroqHealth() {
         model: config.model,
         error: 'AI_RATE_LIMIT_REACHED',
         message: 'The AI assistant has reached its current usage limit. Please try again later.',
+      };
+    }
+
+    if (res.status === 503) {
+      return {
+        available: false,
+        provider: 'groq',
+        model: config.model,
+        error: 'GROQ_UNAVAILABLE',
+        message: 'GroqCloud API is temporarily unavailable (HTTP 503).',
       };
     }
 
@@ -354,6 +489,7 @@ async function executeGroqChatInference({ userId, messages, mockAdapter = null }
   const activeMessages = [...messages];
   let capturedFinancialData = null;
   let capturedInsights = [];
+  let capturedActionProposal = null;
   let round = 0;
   let finalAnswer = '';
 
@@ -411,6 +547,9 @@ async function executeGroqChatInference({ userId, messages, mockAdapter = null }
           if (rawToolResult?.insights) {
             capturedInsights = rawToolResult.insights;
           }
+          if (rawToolResult?.actionProposal || rawToolResult?.intent) {
+            capturedActionProposal = rawToolResult.actionProposal || rawToolResult;
+          }
           console.log(`[STS FINTECH Groq] Executed financial tool '${functionName}' in ${Date.now() - startTime}ms.`);
         } catch (err) {
           console.error(`[STS FINTECH Groq] Tool execution error for '${functionName}':`, err.message);
@@ -437,6 +576,7 @@ async function executeGroqChatInference({ userId, messages, mockAdapter = null }
       answer: finalAnswer,
       financialData: capturedFinancialData,
       insights: capturedInsights,
+      actionProposal: capturedActionProposal,
       provider: 'groq',
       model: config.model,
     };
@@ -480,6 +620,16 @@ async function executeGroqChatInference({ userId, messages, mockAdapter = null }
         success: false,
         error: 'MODEL_UNAVAILABLE',
         message: `The model '${config.model}' is currently unavailable on Groq Free Tier.`,
+      };
+    }
+
+    // Service temporarily unavailable (HTTP 503)
+    if (status === 503 || (err.message && err.message.includes('503'))) {
+      console.warn('[STS FINTECH Groq] GroqCloud service temporarily unavailable (HTTP 503).');
+      return {
+        success: false,
+        error: 'GROQ_UNAVAILABLE',
+        message: 'The cloud AI service is temporarily unavailable. Please try again later.',
       };
     }
 

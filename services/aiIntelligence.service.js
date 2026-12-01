@@ -683,6 +683,37 @@ async function getFinancialOverview(userId, options = {}) {
     highestDay: dailyResult.highestSpendingDay,
   });
 
+  // 1. Financial Health Indicator (Deterministic, Transparent 0-100 Score)
+  let financialHealth = null;
+  try {
+    financialHealth = calculateHealthScoreFromMetrics({
+      summary,
+      comparisons,
+      totalTransactions: summary.totalTransactions,
+    });
+  } catch (healthErr) {
+    console.warn('[STS FINTECH AI] Financial health score warning:', healthErr.message);
+  }
+
+  // 2. Current Month-End Expense Projection (Calendar-Day Run-Rate)
+  let monthEndProjection = null;
+  try {
+    monthEndProjection = await getMonthEndProjection(userId);
+  } catch (projErr) {
+    console.warn('[STS FINTECH AI] Month-end projection warning:', projErr.message);
+  }
+
+  // 3. Rule-Based 50/30/20 Budget Recommendations
+  let budgetRecommendations = null;
+  try {
+    budgetRecommendations = calculateBudgetRecommendationsFromMetrics({
+      summary,
+      categoryAnalysis,
+    });
+  } catch (budgetErr) {
+    console.warn('[STS FINTECH AI] Budget recommendations warning:', budgetErr.message);
+  }
+
   return {
     success: true,
     period,
@@ -709,8 +740,546 @@ async function getFinancialOverview(userId, options = {}) {
     highestSpendingDay: dailyResult.highestSpendingDay,
     comparisons,
     insights,
+    financialHealth,
+    monthEndProjection,
+    budgetRecommendations,
   };
 }
+
+// =============================================================================
+// 9. Cash-Flow & Savings Indicator (Continuous Metric & Outcome Classification)
+// =============================================================================
+function calculateHealthScoreFromMetrics({ summary, comparisons, totalTransactions }) {
+  const totalIncome = summary?.totalIncome || 0;
+  const totalExpenses = summary?.totalExpenses || 0;
+  const totalSavings = summary?.totalSavings !== undefined ? summary.totalSavings : (totalIncome - totalExpenses);
+  const savingsRate = summary?.savingsRate || 0;
+  const count = totalTransactions !== undefined ? totalTransactions : (summary?.totalTransactions || 0);
+
+  const incomeCents = Math.round(totalIncome * 100);
+  const expenseCents = Math.round(totalExpenses * 100);
+
+  // Component 1: Savings Rate (Weight: 40 points)
+  let savingsScore = 0;
+  let savingsExplanation = '';
+  if (totalIncome <= 0) {
+    savingsScore = 0;
+    savingsExplanation = totalExpenses > 0
+      ? 'Zero income recorded against ongoing expenses (0% savings rate).'
+      : 'No income or savings recorded in this reporting period.';
+  } else if (savingsRate < 0) {
+    savingsScore = 0;
+    savingsExplanation = `Deficit spending detected. Expenses exceed income (savings rate: ${savingsRate}%).`;
+  } else if (savingsRate >= 20) {
+    savingsScore = 40;
+    savingsExplanation = `Healthy savings rate of ${savingsRate}% meets or exceeds the 20% benchmark.`;
+  } else {
+    savingsScore = Math.round((savingsRate / 20) * 40 * 10) / 10;
+    savingsExplanation = `Savings rate of ${savingsRate}% is below the recommended 20% benchmark.`;
+  }
+
+  // Component 2: Expense-to-Income Ratio / Budget Cushion (Weight: 35 points)
+  // Uses continuous interpolation across all boundary bands to eliminate discrete jumps
+  let expenseToIncomeScore = 0;
+  let ratio = 0;
+  let expenseExplanation = '';
+  if (totalIncome <= 0) {
+    expenseToIncomeScore = 0;
+    ratio = totalExpenses > 0 ? 1.0 : 0;
+    expenseExplanation = totalExpenses > 0
+      ? '100% expense outflow with zero recorded income.'
+      : 'No transactions recorded to calculate expense-to-income ratio.';
+  } else {
+    ratio = Math.round((totalExpenses / totalIncome) * 10000) / 10000;
+    if (ratio <= 0.50) {
+      expenseToIncomeScore = 35;
+      expenseExplanation = `Strong budget cushion. Expenses absorb only ${Math.round(ratio * 100)}% of income.`;
+    } else if (ratio < 0.70) {
+      // Continuous interpolation between 0.50 (35 pts) and 0.70 (30 pts)
+      const interpolated = 35 - ((ratio - 0.50) / 0.20) * 5;
+      expenseToIncomeScore = Math.round(interpolated * 10) / 10;
+      expenseExplanation = `Comfortable spending ratio. Expenses absorb ${Math.round(ratio * 100)}% of income.`;
+    } else if (ratio < 0.90) {
+      // Continuous interpolation between 0.70 (30 pts) and 0.90 (15 pts)
+      const interpolated = 30 - ((ratio - 0.70) / 0.20) * 15;
+      expenseToIncomeScore = Math.round(interpolated * 10) / 10;
+      expenseExplanation = `Moderate spending ratio. Expenses absorb ${Math.round(ratio * 100)}% of income.`;
+    } else if (ratio <= 1.00) {
+      // Continuous interpolation between 0.90 (15 pts) and 1.00 (5 pts)
+      const interpolated = 15 - ((ratio - 0.90) / 0.10) * 10;
+      expenseToIncomeScore = Math.round(interpolated * 10) / 10;
+      expenseExplanation = `Tight cashflow cushion. Expenses absorb ${Math.round(ratio * 100)}% of income.`;
+    } else {
+      // Deficit: 5 pts at ratio 1.0 down to 0 at ratio 1.5
+      expenseToIncomeScore = Math.max(0, Math.round((5 - (ratio - 1.0) * 10) * 10) / 10);
+      expenseExplanation = `Expenses exceed income by ${Math.round((ratio - 1.0) * 100)}% (deficit spending).`;
+    }
+  }
+
+  // Component 3: Cashflow Trend & Stability (Weight: 25 points)
+  let trendScore = 0;
+  let hasHistory = false;
+  let trendExplanation = '';
+  let trendPct = 0;
+
+  if (comparisons && comparisons.previousPeriod && comparisons.previousPeriod.totalExpenses > 0) {
+    hasHistory = true;
+    trendPct = comparisons.expenseChangePct || 0;
+    if (trendPct <= -10) {
+      trendScore = 25;
+      trendExplanation = `Spending decreased by ${Math.abs(trendPct)}% compared to the previous period.`;
+    } else if (trendPct <= 5) {
+      trendScore = 20;
+      trendExplanation = `Spending remained stable (${trendPct >= 0 ? '+' : ''}${trendPct}% vs previous period).`;
+    } else if (trendPct <= 15) {
+      trendScore = 14;
+      trendExplanation = `Spending increased moderately by ${trendPct}% vs previous period.`;
+    } else if (trendPct <= 30) {
+      trendScore = 8;
+      trendExplanation = `Spending surged by ${trendPct}% vs previous period.`;
+    } else {
+      trendScore = 3;
+      trendExplanation = `Significant spending surge of ${trendPct}% vs previous period.`;
+    }
+  } else {
+    hasHistory = false;
+    trendScore = 15; // Neutral baseline factor
+    trendExplanation = 'Insufficient historical baseline; evaluated on neutral baseline factor.';
+  }
+
+  const rawScore = savingsScore + expenseToIncomeScore + trendScore;
+  const score = count === 0 ? 0 : Math.min(100, Math.max(0, Math.round(rawScore)));
+
+  // Explicit Financial Outcome Classification (not based solely on arbitrary score thresholds)
+  let outcome = 'empty_ledger';
+  let displayLabel = 'Insufficient Data';
+  let label = 'Insufficient Data';
+
+  if (count === 0 || (incomeCents === 0 && expenseCents === 0)) {
+    outcome = 'empty_ledger';
+    displayLabel = 'Insufficient Data';
+    label = 'Insufficient Data';
+  } else if (incomeCents <= 0 && expenseCents > 0) {
+    outcome = 'no_income_with_expenses';
+    displayLabel = 'No Income Recorded / Expenses Exist';
+    label = 'No Income Recorded';
+  } else if (expenseCents > incomeCents) {
+    outcome = 'deficit';
+    displayLabel = 'Deficit / Over-Budget';
+    label = 'Critical / Deficit';
+  } else if (incomeCents > 0 && expenseCents === incomeCents) {
+    outcome = 'break_even';
+    displayLabel = 'Break-even / No Surplus';
+    label = 'Break-even / No Surplus';
+  } else {
+    outcome = 'positive_savings';
+    if (score >= 80) {
+      label = 'Excellent';
+      displayLabel = hasHistory ? 'Excellent' : 'Provisional – Limited History';
+    } else if (score >= 65) {
+      label = 'Good';
+      displayLabel = hasHistory ? 'Good' : 'Provisional – Limited History';
+    } else if (score >= 50) {
+      label = 'Moderate';
+      displayLabel = hasHistory ? 'Moderate' : 'Provisional – Limited History';
+    } else {
+      label = 'Attention Needed';
+      displayLabel = hasHistory ? 'Attention Needed' : 'Provisional – Limited History';
+    }
+  }
+
+  const isProvisional = !hasHistory && count > 0;
+  const confidenceStatus = (hasHistory && count > 0) ? 'confirmed' : 'provisional';
+
+  let limitation = null;
+  if (count === 0) {
+    limitation = 'No financial records found in the selected period. Add records to view indicator score.';
+  } else if (isProvisional) {
+    limitation = 'Provisional indicator based on single-period cash flow. Additional historical reporting periods are required before an ongoing trend assessment can be confirmed.';
+  }
+
+  const combinedCashFlowScore = Math.round((savingsScore + expenseToIncomeScore) * 10) / 10;
+
+  return {
+    indicatorName: 'Cash-Flow & Savings Indicator',
+    score,
+    label,
+    displayLabel,
+    outcome,
+    isProvisional,
+    confidenceStatus,
+    combinedCashFlowScore,
+    maxCombinedCashFlowScore: 75,
+    components: {
+      savingsRate: {
+        score: savingsScore,
+        maxScore: 40,
+        value: savingsRate,
+        explanation: savingsExplanation,
+      },
+      expenseToIncome: {
+        score: expenseToIncomeScore,
+        maxScore: 35,
+        ratio: Math.round(ratio * 100) / 100,
+        explanation: expenseExplanation,
+      },
+      cashFlowTrend: {
+        score: trendScore,
+        maxScore: 25,
+        trendPct,
+        hasHistory,
+        explanation: trendExplanation,
+      },
+    },
+    groupedDimensions: {
+      cashFlowRetentionAndCushion: {
+        title: 'Combined Cash-Flow Retention & Budget Cushion',
+        score: combinedCashFlowScore,
+        maxScore: 75,
+        explanation: 'Savings rate and expense-to-income cushion represent two expressions of the same underlying net cash flow ratio (1 - expenses/income).',
+      },
+      longitudinalTrend: {
+        title: 'Period-over-Period Trend Context',
+        score: trendScore,
+        maxScore: 25,
+        isProvisional,
+        explanation: trendExplanation,
+      },
+    },
+    summary: `${displayLabel}: Score ${score}/100. ${savingsExplanation} ${expenseExplanation}`,
+    disclaimer:
+      'Informational rule-based Cash-Flow & Savings Indicator derived from active ledger records. Not a credit score, investment rating, or comprehensive measure of financial wellbeing.',
+    dataCoverage: {
+      hasIncome: totalIncome > 0,
+      hasExpenses: totalExpenses > 0,
+      hasHistory,
+      totalTransactions: count,
+      limitation,
+    },
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+async function getFinancialHealthScore(userId, period = '30d') {
+  const overview = await getFinancialOverview(userId, { period });
+  return overview.financialHealth;
+}
+
+// =============================================================================
+// 10. Current Month-End Expense Projection (Calendar-Day Run-Rate)
+// =============================================================================
+async function getMonthEndProjection(userId, options = {}) {
+  if (!userId || typeof userId !== 'number') {
+    throw new Error('Valid integer userId is required to calculate month-end projection.');
+  }
+
+  const now = options.targetDate ? new Date(options.targetDate) : new Date();
+  const year = now.getFullYear();
+  const month = now.getMonth() + 1; // 1-12
+
+  // Total calendar days in this specific month (handles leap years e.g. Feb 29 vs 28)
+  const totalDaysInMonth = new Date(year, month, 0).getDate();
+
+  // Elapsed days: capped at totalDaysInMonth, minimum 1 (on 1st of month, elapsed days = 1)
+  const elapsedCalendarDays = Math.max(1, Math.min(now.getDate(), totalDaysInMonth));
+  const remainingCalendarDays = Math.max(0, totalDaysInMonth - elapsedCalendarDays);
+
+  const monthStartStr = `${year}-${String(month).padStart(2, '0')}-01`;
+  const todayStr = formatDateString(now);
+  const monthEndStr = `${year}-${String(month).padStart(2, '0')}-${String(totalDaysInMonth).padStart(2, '0')}`;
+
+  // 1. Month-to-date actual expenses up to today (excludes future-dated transactions)
+  const actualQuery = `
+    SELECT
+      COALESCE(SUM(amount), 0)::numeric AS actual_expense,
+      COUNT(*)::int AS count
+    FROM segregation
+    WHERE user_id = $1
+      AND type IN ('additional_expense', 'fixed_expense', 'bill')
+      AND date >= $2 AND date <= $3;
+  `;
+  const actualRes = await pool.query(actualQuery, [userId, monthStartStr, todayStr]);
+  const actualExpenseToDate = parseFloat(actualRes.rows[0]?.actual_expense) || 0;
+  const actualTransactionCount = parseInt(actualRes.rows[0]?.count, 10) || 0;
+
+  // 2. Scheduled/future commitments in the remainder of the month (exposed separately)
+  let futureCommitments = { amount: 0, count: 0 };
+  if (remainingCalendarDays > 0) {
+    const futureQuery = `
+      SELECT
+        COALESCE(SUM(amount), 0)::numeric AS future_amount,
+        COUNT(*)::int AS future_count
+      FROM segregation
+      WHERE user_id = $1
+        AND type IN ('additional_expense', 'fixed_expense', 'bill')
+        AND date > $2 AND date <= $3;
+    `;
+    const futureRes = await pool.query(futureQuery, [userId, todayStr, monthEndStr]);
+    futureCommitments = {
+      amount: parseFloat(futureRes.rows[0]?.future_amount) || 0,
+      count: parseInt(futureRes.rows[0]?.future_count, 10) || 0,
+    };
+  }
+
+  // 3. Daily run-rate and extrapolation
+  const dailyRunRate = actualExpenseToDate > 0
+    ? Math.round((actualExpenseToDate / elapsedCalendarDays) * 100) / 100
+    : 0;
+
+  let projectedMonthEndExpense = 0;
+  if (elapsedCalendarDays >= totalDaysInMonth) {
+    projectedMonthEndExpense = actualExpenseToDate;
+  } else {
+    projectedMonthEndExpense = Math.round((dailyRunRate * totalDaysInMonth) * 100) / 100;
+  }
+
+  const remainingProjectedExpense = Math.max(
+    0,
+    Math.round((projectedMonthEndExpense - actualExpenseToDate) * 100) / 100
+  );
+
+  return {
+    month: `${year}-${String(month).padStart(2, '0')}`,
+    totalDaysInMonth,
+    elapsedDays: elapsedCalendarDays,
+    remainingDays: remainingCalendarDays,
+    actualExpenseToDate,
+    dailyRunRate,
+    projectedMonthEndExpense,
+    remainingProjectedExpense,
+    futureCommitments,
+    actualTransactionCount,
+    isReliable: elapsedCalendarDays >= 3 && actualTransactionCount > 0,
+    method: 'Linear calendar-day run-rate extrapolation',
+    assumptions:
+      'Assumes spending continues at the current daily average rate through the remainder of the calendar month. Excludes future-dated transactions from actual spending to date. This is an informational run-rate estimate, not a guaranteed financial forecast.',
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+// =============================================================================
+// 11. Explicit 50/30/20 Category Mappings & Recommendation Engine
+// =============================================================================
+// Note: Record types ('fixed_expense', 'additional_expense') MUST NOT be used alone
+// to determine Needs vs Wants. Only explicit category labels are evaluated.
+const NEEDS_CATEGORIES = new Set([
+  'housing',
+  'rent',
+  'mortgage',
+  'utilities',
+  'electricity',
+  'water',
+  'gas',
+  'groceries',
+  'supermarket',
+  'healthcare',
+  'medical',
+  'medicine',
+  'pharmacy',
+  'insurance',
+  'education',
+  'tuition',
+  'school fees',
+  'transportation',
+  'commute',
+  'fuel',
+  'petrol',
+  'diesel',
+  'bills',
+  'childcare',
+  'emi',
+  'loan repayment',
+  'taxes',
+]);
+
+const WANTS_CATEGORIES = new Set([
+  'food & dining',
+  'dining',
+  'dining out',
+  'restaurants',
+  'restaurant',
+  'cafes',
+  'cafe',
+  'entertainment',
+  'movies',
+  'shopping',
+  'clothing',
+  'electronics',
+  'gadgets',
+  'travel',
+  'vacation',
+  'leisure',
+  'subscriptions',
+  'subscription',
+  'ott',
+  'streaming',
+  'hobbies',
+  'hobby',
+  'gaming',
+  'personal care',
+  'salon',
+  'spa',
+  'gifts',
+  'gift',
+  'luxury',
+  'bars',
+  'pubs',
+  'nightlife',
+]);
+
+function calculateBudgetRecommendationsFromMetrics({ summary, categoryAnalysis }) {
+  const verifiedIncome = summary?.totalIncome || 0;
+  const totalExpenses = summary?.totalExpenses || 0;
+  const categories = categoryAnalysis?.categories || [];
+
+  // 50% Needs, 30% Wants, 20% Savings
+  const needsTarget = Math.round(verifiedIncome * 0.50 * 100) / 100;
+  const wantsTarget = Math.round(verifiedIncome * 0.30 * 100) / 100;
+  const savingsTarget = Math.round(verifiedIncome * 0.20 * 100) / 100;
+
+  let actualNeeds = 0;
+  let actualWants = 0;
+  let unclassifiedSpending = 0;
+
+  const needsBreakdown = [];
+  const wantsBreakdown = [];
+  const unclassifiedCategories = [];
+
+  for (const cat of categories) {
+    const rawName = (cat.category || '').trim();
+    const normalized = rawName.toLowerCase();
+    const amount = Number(cat.amount) || 0;
+    const count = cat.count || 0;
+
+    if (NEEDS_CATEGORIES.has(normalized)) {
+      actualNeeds += amount;
+      needsBreakdown.push({ category: rawName, amount, count });
+    } else if (WANTS_CATEGORIES.has(normalized)) {
+      actualWants += amount;
+      wantsBreakdown.push({ category: rawName, amount, count });
+    } else {
+      unclassifiedSpending += amount;
+      unclassifiedCategories.push({ category: rawName, amount, count });
+    }
+  }
+
+  actualNeeds = Math.round(actualNeeds * 100) / 100;
+  actualWants = Math.round(actualWants * 100) / 100;
+  unclassifiedSpending = Math.round(unclassifiedSpending * 100) / 100;
+
+  const actualSavings = Math.round((verifiedIncome - totalExpenses) * 100) / 100;
+
+  const needsVariance = Math.round((actualNeeds - needsTarget) * 100) / 100;
+  const wantsVariance = Math.round((actualWants - wantsTarget) * 100) / 100;
+  const savingsVariance = Math.round((actualSavings - savingsTarget) * 100) / 100;
+
+  const totalClassified = Math.round((actualNeeds + actualWants) * 100) / 100;
+  const classificationCoveragePct = totalExpenses > 0
+    ? Math.round(((totalClassified / totalExpenses) * 100) * 10) / 10
+    : 100;
+
+  // Advisory recommendations
+  const recommendations = [];
+
+  if (verifiedIncome === 0) {
+    recommendations.push(
+      'Zero income recorded in this period. The 50/30/20 guideline requires verified income to establish target allocations.'
+    );
+  } else {
+    if (actualNeeds > needsTarget) {
+      recommendations.push(
+        `Essential expenses (₹${actualNeeds.toLocaleString('en-IN')}) exceed the 50% target (₹${needsTarget.toLocaleString('en-IN')}) by ₹${needsVariance.toLocaleString('en-IN')}. Look for potential optimizations in fixed recurring utilities or groceries.`
+      );
+    } else {
+      recommendations.push(
+        `Essential needs spending (₹${actualNeeds.toLocaleString('en-IN')}) is within the 50% target (₹${needsTarget.toLocaleString('en-IN')}).`
+      );
+    }
+
+    if (actualWants > wantsTarget) {
+      recommendations.push(
+        `Discretionary spending (₹${actualWants.toLocaleString('en-IN')}) exceeds the 30% target by ₹${wantsVariance.toLocaleString('en-IN')}. Review non-essential dining, shopping, or entertainment.`
+      );
+    } else {
+      recommendations.push(
+        `Discretionary wants spending (₹${actualWants.toLocaleString('en-IN')}) is well-managed within the 30% target (₹${wantsTarget.toLocaleString('en-IN')}).`
+      );
+    }
+
+    if (actualSavings >= savingsTarget) {
+      recommendations.push(
+        `Great discipline! Net savings (₹${actualSavings.toLocaleString('en-IN')}) meets or exceeds the 20% target (₹${savingsTarget.toLocaleString('en-IN')}).`
+      );
+    } else if (actualSavings < 0) {
+      recommendations.push(
+        `Deficit cash flow detected (negative savings of ₹${Math.abs(actualSavings).toLocaleString('en-IN')}). Prioritize balancing total expenditure with incoming cash flow.`
+      );
+    } else {
+      recommendations.push(
+        `Net savings (₹${actualSavings.toLocaleString('en-IN')}) is below the 20% savings target (₹${savingsTarget.toLocaleString('en-IN')}). Aim to retain at least ₹${Math.abs(savingsVariance).toLocaleString('en-IN')} more.`
+      );
+    }
+  }
+
+  if (unclassifiedSpending > 0) {
+    recommendations.push(
+      `₹${unclassifiedSpending.toLocaleString('en-IN')} across ${unclassifiedCategories.length} categories could not be classified into Needs or Wants based on standard category labels.`
+    );
+  }
+
+  return {
+    verifiedIncomeBasis: verifiedIncome,
+    totalExpenses,
+    framework: '50/30/20 Rule-Based Advisory Framework',
+    allocations: {
+      needs: {
+        targetPercentage: 50,
+        targetAmount: needsTarget,
+        actualAmount: actualNeeds,
+        variance: needsVariance,
+        status: actualNeeds > needsTarget ? 'over_budget' : 'within_budget',
+        categories: needsBreakdown,
+      },
+      wants: {
+        targetPercentage: 30,
+        targetAmount: wantsTarget,
+        actualAmount: actualWants,
+        variance: wantsVariance,
+        status: actualWants > wantsTarget ? 'over_budget' : 'within_budget',
+        categories: wantsBreakdown,
+      },
+      savings: {
+        targetPercentage: 20,
+        targetAmount: savingsTarget,
+        actualAmount: actualSavings,
+        variance: savingsVariance,
+        status: actualSavings >= savingsTarget ? 'target_achieved' : 'below_target',
+      },
+    },
+    unclassified: {
+      amount: unclassifiedSpending,
+      categories: unclassifiedCategories,
+      explanation:
+        'Categories not matching verified Needs or Wants dictionaries are preserved as unclassified. STS Fintech does not guess unverified classifications.',
+    },
+    classificationCoverage: {
+      classifiedAmount: totalClassified,
+      totalExpenses,
+      coveragePercentage: classificationCoveragePct,
+    },
+    recommendations,
+    disclaimer:
+      'The 50/30/20 framework is an informational budgeting guideline and may not suit every financial situation. STS Fintech does not automatically modify user budgets or transfer funds.',
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+async function getBudgetRecommendations(userId, period = '30d') {
+  const overview = await getFinancialOverview(userId, { period });
+  return overview.budgetRecommendations;
+}
+
+const { detectRecurringExpenses } = require('./recurringExpense.service');
 
 module.exports = {
   getIncomeSummary,
@@ -724,4 +1293,10 @@ module.exports = {
   getYearlyComparison,
   getSpendingInsights: generateStatisticalInsights,
   getFinancialOverview,
+  getFinancialHealthScore,
+  getMonthEndProjection,
+  getBudgetRecommendations,
+  getRecurringExpenses: detectRecurringExpenses,
+  calculateHealthScoreFromMetrics,
+  calculateBudgetRecommendationsFromMetrics,
 };
