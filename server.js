@@ -174,6 +174,52 @@ app.use(
 
 app.use(express.json({ limit: '1mb' }));
 
+// Populate req.cookies from Cookie header without requiring external middleware
+const { parseCookieHeader } = require('./utils/authToken');
+app.use((req, res, next) => {
+  if (!req.cookies) {
+    req.cookies = parseCookieHeader(req.headers?.cookie);
+  }
+  next();
+});
+
+/**
+ * GET /health & GET /api/health
+ * Fast, zero-DB health check (registered before sessionMiddleware so cold-starts stay instant)
+ */
+app.get(['/health', '/api/health'], (req, res) => {
+  res.status(200).json({
+    ok: true,
+    status: 'healthy',
+    company: COMPANY_NAME,
+    service: 'ExpenseTrack Backend API',
+    timestamp: new Date().toISOString(),
+    uptime: process.uptime(),
+  });
+});
+
+/**
+ * GET /api/warmup
+ * Lightweight public warmup endpoint to wake both Render API and Neon PostgreSQL
+ */
+app.get('/api/warmup', async (req, res) => {
+  let dbReady = false;
+  if (isDatabaseConfigured && pool) {
+    try {
+      await pool.query('SELECT 1');
+      dbReady = true;
+    } catch (err) {
+      console.warn('[STS FINTECH] Warmup DB ping warning:', err.message);
+    }
+  }
+  return res.status(200).json({
+    ok: true,
+    warmed: true,
+    database: isDatabaseConfigured ? (dbReady ? 'connected' : 'waking') : 'offline',
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // Server-side PostgreSQL sessions
 app.use(sessionMiddleware);
 
@@ -211,21 +257,6 @@ app.use('/api/ai/microservice', aiMicroserviceRoutes);
 
 // Financial Intelligence & Analytics APIs
 app.use('/api/ai', aiRoutes);
-
-/**
- * GET /health & GET /api/health
- * Operational status and company metadata (Publicly accessible)
- */
-app.get(['/health', '/api/health'], (req, res) => {
-  res.status(200).json({
-    status: 'healthy',
-    company: COMPANY_NAME,
-    service: 'ExpenseTrack Backend API',
-    database: isDatabaseConfigured ? 'connected' : 'offline',
-    timestamp: new Date().toISOString(),
-    uptime: process.uptime(),
-  });
-});
 
 /**
  * =========================================================================

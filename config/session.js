@@ -2,7 +2,7 @@ const session = require('express-session');
 const connectPgSimple = require('connect-pg-simple');
 const pool = require('../db');
 
-const isProduction = process.env.NODE_ENV === 'production';
+const isProduction = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER);
 const sessionSecret = process.env.SESSION_SECRET;
 
 if (!sessionSecret || sessionSecret.length < 32) {
@@ -12,6 +12,25 @@ if (!sessionSecret || sessionSecret.length < 32) {
 const PgSession = connectPgSimple(session);
 
 const cookieName = isProduction ? '__Host-sts.sid' : 'sts.sid';
+
+function getSessionCookieOptions() {
+  return {
+    httpOnly: true,
+    secure: isProduction,
+    sameSite: isProduction ? 'none' : 'lax',
+    path: '/',
+    maxAge: 8 * 60 * 60 * 1000,
+  };
+}
+
+function getClearCookieOptions() {
+  return {
+    httpOnly: true,
+    secure: isProduction,
+    sameSite: isProduction ? 'none' : 'lax',
+    path: '/',
+  };
+}
 
 const sessionMiddleware = session({
   name: cookieName,
@@ -25,13 +44,13 @@ const sessionMiddleware = session({
   saveUninitialized: false,
   rolling: true,
   proxy: true,
-  cookie: {
-    httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? 'none' : 'lax',
-    path: '/',
-    maxAge: 8 * 60 * 60 * 1000,
-  },
+  cookie: getSessionCookieOptions(),
 });
 
-module.exports = { sessionMiddleware, cookieName };
+module.exports = {
+  sessionMiddleware,
+  cookieName,
+  isProduction,
+  getSessionCookieOptions,
+  getClearCookieOptions,
+};

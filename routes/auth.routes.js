@@ -5,6 +5,8 @@ const { z } = require('zod');
 const pool = require('../db');
 const authenticate = require('../middleware/authenticate');
 const { createCsrfToken } = require('../middleware/csrf');
+const { cookieName, getClearCookieOptions } = require('../config/session');
+const { signAuthToken } = require('../utils/authToken');
 
 const router = express.Router();
 
@@ -93,7 +95,7 @@ router.post('/register', registerLimiter, async (req, res, next) => {
     }
 
     const name = parsed.data.name;
-    const email = parsed.data.email.toLowerCase();
+    const email = parsed.data.email.trim().toLowerCase();
 
     const passwordHash = await argon2.hash(
       parsed.data.password,
@@ -116,10 +118,13 @@ router.post('/register', registerLimiter, async (req, res, next) => {
 
     await saveSession(req);
 
+    const token = signAuthToken(user);
+
     return res.status(201).json({
       success: true,
       message: 'Account created successfully.',
       user,
+      token,
       csrfToken: req.session.csrfToken,
     });
   } catch (error) {
@@ -146,12 +151,12 @@ router.post('/login', loginLimiter, async (req, res, next) => {
       });
     }
 
-    const email = parsed.data.email.toLowerCase();
+    const email = parsed.data.email.trim().toLowerCase();
 
     const result = await pool.query(
       `SELECT id, name, email, password_hash, role, is_active
        FROM users
-       WHERE email = $1`,
+       WHERE LOWER(email) = $1`,
       [email]
     );
 
@@ -190,15 +195,20 @@ router.post('/login', loginLimiter, async (req, res, next) => {
 
     await saveSession(req);
 
+    const safeUser = {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+    };
+
+    const token = signAuthToken(safeUser);
+
     return res.json({
       success: true,
       message: 'Login successful.',
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-      },
+      user: safeUser,
+      token,
       csrfToken: req.session.csrfToken,
     });
   } catch (error) {
@@ -216,25 +226,26 @@ router.get('/me', authenticate, (req, res) => {
 
 // Logout
 router.post('/logout', authenticate, async (req, res, next) => {
-  req.session.destroy((error) => {
-    if (error) return next(error);
+  const clearOpts = getClearCookieOptions();
 
-    res.clearCookie(
-      process.env.NODE_ENV === 'production' ? '__Host-sts.sid' : 'sts.sid',
-      {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        sameSite:
-          process.env.NODE_ENV === 'production' ? 'none' : 'lax',
-        path: '/',
-      }
-    );
+  const finishLogout = () => {
+    res.clearCookie(cookieName, clearOpts);
+    res.clearCookie('token', clearOpts);
 
     return res.json({
       success: true,
       message: 'Logged out successfully.',
     });
-  });
+  };
+
+  if (req.session && typeof req.session.destroy === 'function') {
+    req.session.destroy((error) => {
+      if (error) return next(error);
+      return finishLogout();
+    });
+  } else {
+    return finishLogout();
+  }
 });
 
 module.exports = router;
