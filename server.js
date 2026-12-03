@@ -13,6 +13,7 @@ const authRoutes = require('./routes/auth.routes');
 const splitsRoutes = require('./routes/splits.routes');
 const aiRoutes = require('./routes/ai.routes');
 const aiMicroserviceRoutes = require('./routes/aiMicroservice.routes');
+const whatsappRoutes = require('./routes/whatsapp.routes');
 
 const isDatabaseConfigured = Boolean(process.env.DATABASE_URL);
 
@@ -257,6 +258,9 @@ app.use('/api/ai/microservice', aiMicroserviceRoutes);
 
 // Financial Intelligence & Analytics APIs
 app.use('/api/ai', aiRoutes);
+
+// WhatsApp QR & Reminder APIs
+app.use('/api/whatsapp', whatsappRoutes);
 
 /**
  * =========================================================================
