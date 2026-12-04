@@ -7,7 +7,7 @@
 
 const http = require('http');
 
-const BASE_URL = 'http://localhost:5000';
+const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
 
 class SessionClient {
   constructor() {
@@ -397,6 +397,7 @@ async function runPhase4Tests() {
   const pool = require('../db');
   await pool.query('DELETE FROM split_groups WHERE id = $1', [groupId]);
   await pool.query('DELETE FROM users WHERE id IN ($1, $2, $3)', [userAId, userBId, userCId]);
+  await pool.end();
   console.log('  ✔ Cleaned up test group and 3 test user accounts.');
 
   console.log('\n========================================================');

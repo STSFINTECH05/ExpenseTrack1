@@ -29,7 +29,7 @@ const {
   calculateBudgetRecommendationsFromMetrics,
 } = require('../services/aiIntelligence.service');
 
-const BASE_URL = 'http://localhost:5000';
+const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
 
 // Cookie & CSRF jar for requests
 class SessionClient {

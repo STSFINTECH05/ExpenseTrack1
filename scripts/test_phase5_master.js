@@ -15,7 +15,7 @@
 const http = require('http');
 const pool = require('../db');
 
-const BASE_URL = 'http://localhost:5000';
+const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
 
 class SessionClient {
   constructor(name = 'Client') {
@@ -137,10 +137,12 @@ async function runPhase5MasterTestSuite() {
   const clientA = new SessionClient('User A');
   const clientB = new SessionClient('User B');
   const clientC = new SessionClient('User C');
-  const clientDemo = new SessionClient('Demo User');
+  const clientSeed = new SessionClient('Seed User');
 
   const createdUserIds = [];
   const createdGroupIds = [];
+  let tempNullSegId = null;
+  let tempNullFinId = null;
 
   try {
     // =========================================================================
@@ -148,23 +150,40 @@ async function runPhase5MasterTestSuite() {
     // =========================================================================
     console.log('▶ [SECTION 1] Multi-User Authentication Testing...');
 
-    // 1.1 Demo User (ID 1) login
-    const demoLoginRes = await clientDemo.post('/api/auth/login', {
-      email: 'demo@stsfintech.com',
-      password: 'demo-password',
+    // 1.1 Seed User registration, logout, login & cookie flags + session regeneration
+    const seedEmail = `test_p5_seed_${ts}@stsfintech.com`;
+    const seedReg = await clientSeed.post('/api/auth/register', {
+      name: 'Seed User',
+      email: seedEmail,
+      password,
+      role: 'finance_member',
     });
-    if (demoLoginRes.status !== 200 || !demoLoginRes.body.user || demoLoginRes.body.user.id !== 1) {
-      throw new Error(`Demo User login failed: ${JSON.stringify(demoLoginRes.body)}`);
+    if (seedReg.status !== 201 || !seedReg.body.user) {
+      throw new Error(`Seed User registration failed: ${JSON.stringify(seedReg.body)}`);
     }
-    console.log(`  ✔ Demo User logged in successfully with preserved ID 1 (${demoLoginRes.body.user.email})`);
+    const seedUserId = seedReg.body.user.id;
+    createdUserIds.push(seedUserId);
+    await clientSeed.post('/api/auth/logout', {});
 
-    // Verify Demo session cookie flags
-    const demoCookieHeader = clientDemo.rawSetCookie ? clientDemo.rawSetCookie.join('; ') : '';
-    if (!demoCookieHeader.toLowerCase().includes('httponly')) {
-      console.warn('  ⚠ Warning: HttpOnly flag not detected in set-cookie header');
-    } else {
-      console.log('  ✔ HttpOnly cookie security verified for user session');
+    const preLoginCookie = clientSeed.cookie;
+    const seedLoginRes = await clientSeed.post('/api/auth/login', {
+      email: seedEmail,
+      password,
+    });
+    if (seedLoginRes.status !== 200 || !seedLoginRes.body.user || seedLoginRes.body.user.id !== seedUserId) {
+      throw new Error(`Seed User login failed: ${JSON.stringify(seedLoginRes.body)}`);
     }
+    if (preLoginCookie && clientSeed.cookie === preLoginCookie) {
+      throw new Error('Session ID did not rotate/regenerate on login!');
+    }
+    console.log(`  ✔ Seed User logged in successfully with ID ${seedUserId} and rotated session (${seedLoginRes.body.user.email})`);
+
+    // Verify session cookie flags
+    const seedCookieHeader = clientSeed.rawSetCookie ? clientSeed.rawSetCookie.join('; ') : '';
+    if (!seedCookieHeader.toLowerCase().includes('httponly')) {
+      throw new Error('HttpOnly flag missing from Set-Cookie header');
+    }
+    console.log('  ✔ HttpOnly cookie security verified for user session');
 
     // 1.2 Register User A
     const regARes = await clientA.post('/api/auth/register', {
@@ -314,40 +333,41 @@ async function runPhase5MasterTestSuite() {
     if (payARes.status !== 201) throw new Error(`User A payment creation failed: ${JSON.stringify(payARes.body)}`);
     const payAId = getId(payARes);
 
-    // Transaction
-    const txARes = await clientA.post('/api/transactions', {
+    // Additional Segregation Expense (replacing deprecated /api/transactions)
+    const txARes = await clientA.post('/api/segregation', {
+      name: 'JetBrains Annual License',
       amount: 5000,
-      type: 'debit',
-      category: 'Software Licenses',
-      description: 'JetBrains Annual License',
+      type: 'additional_expense',
+      category: 'Software Subscription',
       date: '2026-11-09',
+      schedule: 'Yearly',
     });
-    if (txARes.status !== 201) throw new Error(`User A transaction creation failed: ${JSON.stringify(txARes.body)}`);
+    if (txARes.status !== 201) throw new Error(`User A segregation license creation failed: ${JSON.stringify(txARes.body)}`);
     const txAId = getId(txARes);
 
-    console.log('  ✔ User A successfully created records across Income, Expense, Wallet, Goal, Payment, Transaction');
+    console.log('  ✔ User A successfully created records across Income, Expense, Wallet, Goal, Payment, Segregation License');
 
     // 2.2 Verify User B sees NONE of User A's data
-    const [bSeg, bWal, bGoals, bPay, bTx, bDash] = await Promise.all([
+    const [bSeg, bFin, bWal, bGoals, bPay, bDash] = await Promise.all([
       clientB.get('/api/segregation'),
+      clientB.get('/api/finance-records'),
       clientB.get('/api/wallets'),
       clientB.get('/api/goal-wallets'),
       clientB.get('/api/payments'),
-      clientB.get('/api/transactions'),
       clientB.get('/api/dashboard/summary'),
     ]);
 
     const bSegList = getList(bSeg);
+    const bFinList = getList(bFin);
     const bWalList = getList(bWal);
     const bGoalList = getList(bGoals);
     const bPayList = getList(bPay);
-    const bTxList = getList(bTx);
 
     if (bSegList.length !== 0) throw new Error(`User B saw User A segregation records! Count: ${bSegList.length}`);
+    if (bFinList.length !== 0) throw new Error(`User B saw User A finance_records! Count: ${bFinList.length}`);
     if (bWalList.length !== 0) throw new Error(`User B saw User A wallet records! Count: ${bWalList.length}`);
     if (bGoalList.length !== 0) throw new Error(`User B saw User A goal wallet records! Count: ${bGoalList.length}`);
     if (bPayList.length !== 0) throw new Error(`User B saw User A payment records! Count: ${bPayList.length}`);
-    if (bTxList.length !== 0) throw new Error(`User B saw User A transaction records! Count: ${bTxList.length}`);
     const bDashData = getDash(bDash);
     if (parseFloat(bDashData.totalIncome || 0) !== 0 || parseFloat(bDashData.totalExpense || 0) !== 0) {
       throw new Error(`User B dashboard leaked User A totals! Got: ${JSON.stringify(bDash.body)}`);
@@ -421,14 +441,29 @@ async function runPhase5MasterTestSuite() {
     console.log('  ✔ user_id spoofing immunity confirmed: backend derived user_id strictly from authenticated session');
 
     // 2.5 Unassigned Test Expense (user_id = NULL) leak check
+    const nullSegRes = await pool.query(
+      `INSERT INTO segregation (type, name, description, date, category, amount, schedule, user_id)
+       VALUES ('additional_expense', 'Test Expense', 'Unowned legacy check', '2026-11-01', 'General', 450, 'One-time', NULL)
+       RETURNING id;`
+    );
+    tempNullSegId = nullSegRes.rows[0].id;
+    const nullFinRes = await pool.query(
+      `INSERT INTO finance_records (type, name, description, date, category, amount, schedule, user_id)
+       VALUES ('additional_expense', 'Test Expense', 'Unowned legacy check', '2026-11-01', 'General', 450, 'One-time', NULL)
+       RETURNING id;`
+    );
+    tempNullFinId = nullFinRes.rows[0].id;
+
     const allSegA = getList(await clientA.get('/api/segregation'));
     const allSegB = getList(await clientB.get('/api/segregation'));
-    const leakedA = allSegA.some((r) => r.name === 'Test Expense');
-    const leakedB = allSegB.some((r) => r.name === 'Test Expense');
+    const allFinA = getList(await clientA.get('/api/finance-records'));
+    const allFinB = getList(await clientB.get('/api/finance-records'));
+    const leakedA = allSegA.some((r) => r.name === 'Test Expense') || allFinA.some((r) => r.name === 'Test Expense');
+    const leakedB = allSegB.some((r) => r.name === 'Test Expense') || allFinB.some((r) => r.name === 'Test Expense');
     if (leakedA || leakedB) {
       throw new Error('Unassigned Test Expense (user_id = NULL) was leaked to authenticated users!');
     }
-    console.log('  ✔ Legacy unassigned record (user_id = NULL) remains protected and un-leaked');
+    console.log('  ✔ Unowned record (user_id = NULL) remains protected and un-leaked across segregation & finance-records');
 
     console.log('✅ SECTION 2 PASSED: Financial Data Isolation & Anti-Tampering Verified!\n');
 
@@ -610,8 +645,8 @@ async function runPhase5MasterTestSuite() {
     if (aDashRes.status !== 200) throw new Error('Failed to get User A dashboard summary');
 
     const expectedIncome = 65000;
-    const expectedExpense = 12000;
-    const expectedNetBalance = expectedIncome - expectedExpense; // 53000
+    const expectedExpense = 17000; // 12000 (AWS Cloud) + 5000 (JetBrains License)
+    const expectedNetBalance = expectedIncome - expectedExpense; // 48000
 
     const aDash = getDash(aDashRes);
     const actualIncome = parseFloat(aDash.totalIncome || 0);
@@ -718,27 +753,27 @@ async function runPhase5MasterTestSuite() {
     const freshReg = await freshClient.post('/api/auth/register', { name: 'Fresh User', email: freshEmail, password });
     createdUserIds.push(freshReg.body.user.id);
 
-    const [fSeg, fWal, fGoal, fPay, fTx, fDash] = await Promise.all([
+    const [fSeg, fFin, fWal, fGoal, fPay, fDash] = await Promise.all([
       freshClient.get('/api/segregation'),
+      freshClient.get('/api/finance-records'),
       freshClient.get('/api/wallets'),
       freshClient.get('/api/goal-wallets'),
       freshClient.get('/api/payments'),
-      freshClient.get('/api/transactions'),
       freshClient.get('/api/dashboard/summary'),
     ]);
 
     const fSegList = getList(fSeg);
+    const fFinList = getList(fFin);
     const fWalList = getList(fWal);
     const fGoalList = getList(fGoal);
     const fPayList = getList(fPay);
-    const fTxList = getList(fTx);
 
     if (
       fSegList.length !== 0 ||
+      fFinList.length !== 0 ||
       fWalList.length !== 0 ||
       fGoalList.length !== 0 ||
       fPayList.length !== 0 ||
-      fTxList.length !== 0 ||
       parseFloat(getDash(fDash).totalIncome || 0) !== 0 ||
       parseFloat(getDash(fDash).totalExpense || 0) !== 0 ||
       parseFloat(getDash(fDash).netBalance || 0) !== 0
@@ -750,49 +785,54 @@ async function runPhase5MasterTestSuite() {
     console.log('✅ SECTION 5 PASSED: Frontend & Backend Integration Verified!\n');
 
     // =========================================================================
-    // SECTION 6: EXISTING DATA PRESERVATION (DEMO USER, CATEGORIES, TXS)
+    // SECTION 6: DATA PRESERVATION, DEPRECATED ROUTES & SCHEMA INTEGRITY
     // =========================================================================
-    console.log('▶ [SECTION 6] Existing Data Preservation Verification...');
+    console.log('▶ [SECTION 6] Data Preservation, Deprecated Routes & Schema Integrity...');
 
-    // 6.1 Demo User ID 1 and credentials
-    const demoUserRow = await pool.query('SELECT id, email, role, password_hash FROM users WHERE id = 1');
-    if (demoUserRow.rows.length !== 1 || demoUserRow.rows[0].email !== 'demo@stsfintech.com') {
-      throw new Error('Demo User (ID 1) corrupted or missing from database!');
+    // 6.1 Verify User A's segregation & wallet records remained intact across Section 3/4 operations
+    const aSegPersist = getList(await clientA.get('/api/segregation'));
+    if (
+      aSegPersist.length !== 3 ||
+      !aSegPersist.some((r) => r.id === incAId) ||
+      !aSegPersist.some((r) => r.id === expAId) ||
+      !aSegPersist.some((r) => r.id === txAId)
+    ) {
+      throw new Error(`User A segregation records altered unexpectedly! Found: ${aSegPersist.length}`);
     }
-    console.log(`  ✔ Demo User preserved: ID 1, email: ${demoUserRow.rows[0].email}, role: ${demoUserRow.rows[0].role}`);
+    console.log('  ✔ User A segregation records (3 rows) remained preserved across multi-user operations');
 
-    // 6.2 Pre-existing categories count
-    const catCheck = await pool.query('SELECT count(*) FROM categories');
-    const catCount = parseInt(catCheck.rows[0].count);
-    if (catCount !== 10) {
-      throw new Error(`Pre-existing categories altered! Expected: 10, Found: ${catCount}`);
+    // 6.2 Verify removed legacy endpoints strictly return 404
+    for (const removed of ['/api/transactions', '/api/categories', '/api/accounts', '/api/budgets']) {
+      const removedRes = await clientA.get(removed);
+      if (removedRes.status !== 404) {
+        throw new Error(`Removed route ${removed} still responds with ${removedRes.status} instead of 404`);
+      }
     }
-    console.log(`  ✔ All 10 pre-existing categories preserved intact`);
+    console.log('  ✔ Deprecated routes (/api/transactions, /api/categories, /api/accounts, /api/budgets) all return 404');
 
-    // 6.3 Pre-existing transactions count
-    const txCheck = await pool.query('SELECT count(*) FROM transactions WHERE user_id = 1 OR user_id IS NULL');
-    const txCount = parseInt(txCheck.rows[0].count);
-    if (txCount !== 3) {
-      throw new Error(`Pre-existing transactions altered! Expected: 3, Found: ${txCount}`);
-    }
-    console.log(`  ✔ All 3 pre-existing transactions preserved intact`);
-
-    // 6.4 Unassigned Test Expense (user_id = NULL) in finance_records
-    const nullExpCheck = await pool.query('SELECT id, name, amount, user_id FROM finance_records WHERE user_id IS NULL');
+    // 6.3 Unassigned Test Expense (user_id = NULL) remains preserved in DB and isolated
+    const nullExpCheck = await pool.query('SELECT id, name, amount, user_id FROM finance_records WHERE id = $1 AND user_id IS NULL', [tempNullFinId]);
     if (nullExpCheck.rows.length !== 1 || nullExpCheck.rows[0].name !== 'Test Expense') {
       throw new Error('Unassigned Test Expense with user_id = NULL missing or altered!');
     }
-    console.log(`  ✔ Test Expense (ID ${nullExpCheck.rows[0].id}, Amount ₹${nullExpCheck.rows[0].amount}) preserved with user_id = NULL`);
+    console.log(`  ✔ Unassigned Test Expense (ID ${nullExpCheck.rows[0].id}) preserved with user_id = NULL`);
 
-    // 6.5 Schema migrations record check
-    const migCheck = await pool.query('SELECT filename FROM schema_migrations ORDER BY id');
-    const migFiles = migCheck.rows.map((r) => r.filename);
-    if (!migFiles.includes('002_user_data_isolation.sql') || !migFiles.includes('003_split_collect_persistence.sql')) {
-      throw new Error(`Migrations missing from schema_migrations! Found: ${JSON.stringify(migFiles)}`);
+    // 6.4 Verify INTEGER user_id columns across active tables
+    const colCheck = await pool.query(
+      `SELECT table_name, data_type
+       FROM information_schema.columns
+       WHERE table_schema = 'public'
+         AND column_name = 'user_id'
+         AND table_name IN ('segregation', 'finance_records', 'wallets', 'goal_wallets', 'payments')`
+    );
+    for (const row of colCheck.rows) {
+      if (row.data_type !== 'integer') {
+        throw new Error(`Expected INTEGER user_id on ${row.table_name}, got ${row.data_type}`);
+      }
     }
-    console.log(`  ✔ Schema migrations table recorded: ${migFiles.join(', ')}`);
+    console.log(`  ✔ Verified INTEGER user_id schema across ${colCheck.rows.length} financial tables`);
 
-    console.log('✅ SECTION 6 PASSED: Existing Data Integrity 100% Preserved!\n');
+    console.log('✅ SECTION 6 PASSED: Data Preservation & Schema Integrity 100% Verified!\n');
 
     // =========================================================================
     // SECTION 7: PRODUCTION SECURITY AUDIT
@@ -830,16 +870,23 @@ async function runPhase5MasterTestSuite() {
       ['POST', '/api/goal-wallets'],
       ['GET', '/api/payments'],
       ['POST', '/api/payments'],
-      ['GET', '/api/transactions'],
-      ['POST', '/api/transactions'],
+      ['GET', '/api/finance-records'],
+      ['POST', '/api/finance-records'],
       ['GET', '/api/dashboard/summary'],
       ['GET', '/api/splits/groups'],
       ['POST', '/api/splits/groups'],
       ['GET', '/api/splits/invitations'],
     ];
 
+    // Verify unauthenticated POST without CSRF token is rejected with 403
+    const noCsrfUnauth = await unauthClient.request('POST', '/api/segregation', { name: 'Test' }, { 'Skip-CSRF-Fetch': 'true' });
+    if (noCsrfUnauth.status !== 403) {
+      throw new Error(`Unauthenticated POST without CSRF was not rejected with 403! Got: ${noCsrfUnauth.status}`);
+    }
+
+    // Verify with an anonymous CSRF token that authenticate strictly rejects all 15 endpoints with 401
     for (const [m, ep] of protectedEndpoints) {
-      const res = await unauthClient.request(m, ep, m === 'POST' ? { name: 'Test' } : null, { 'Skip-CSRF-Fetch': 'true' });
+      const res = await unauthClient.request(m, ep, m === 'POST' ? { name: 'Test' } : null);
       if (res.status !== 401) {
         throw new Error(`Endpoint ${m} ${ep} did not reject unauthenticated request with 401! Got: ${res.status}`);
       }
@@ -854,6 +901,12 @@ async function runPhase5MasterTestSuite() {
     // =========================================================================
     console.log('🧹 Cleaning up temporary test data...');
     try {
+      if (tempNullSegId) {
+        await pool.query('DELETE FROM segregation WHERE id = $1 AND user_id IS NULL', [tempNullSegId]);
+      }
+      if (tempNullFinId) {
+        await pool.query('DELETE FROM finance_records WHERE id = $1 AND user_id IS NULL', [tempNullFinId]);
+      }
       if (createdUserIds.length > 0) {
         await pool.query('DELETE FROM split_groups WHERE owner_id = ANY($1::int[])', [createdUserIds]);
       }
@@ -867,10 +920,10 @@ async function runPhase5MasterTestSuite() {
         await pool.query('DELETE FROM wallets WHERE user_id = ANY($1::int[])', [createdUserIds]);
         await pool.query('DELETE FROM goal_wallets WHERE user_id = ANY($1::int[])', [createdUserIds]);
         await pool.query('DELETE FROM payments WHERE user_id = ANY($1::int[])', [createdUserIds]);
-        await pool.query('DELETE FROM transactions WHERE user_id = ANY($1::int[])', [createdUserIds]);
         await pool.query('DELETE FROM split_group_members WHERE user_id = ANY($1::int[])', [createdUserIds]);
         await pool.query('DELETE FROM users WHERE id = ANY($1::int[])', [createdUserIds]);
       }
+      await pool.end();
       console.log('  ✔ All temporary test groups, financial records, and user accounts cleaned up cleanly.');
     } catch (cleanupErr) {
       console.error('  ⚠ Cleanup error:', cleanupErr.message);
