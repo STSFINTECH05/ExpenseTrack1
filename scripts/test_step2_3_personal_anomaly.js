@@ -7,8 +7,9 @@
  */
 
 const assert = require('assert');
+const app = require('../server');
 const pool = require('../db');
-const { assertTestDatabase, createRandomArgon2Hash } = require('./testDbGuard');
+const { startIsolatedTestServer, createRandomArgon2Hash } = require('./testDbGuard');
 const {
   evaluateTransactionAgainstHistory,
   getRecentSpendingVariance,
@@ -41,7 +42,7 @@ const {
   sanitizeSpendingVariancePayload,
 } = require('../services/aiChatbot.service');
 
-const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
+let BASE_URL = null;
 
 // Cookie & CSRF jar for HTTP requests
 class SessionClient {
@@ -167,7 +168,8 @@ async function runTests() {
   console.log('STS FINTECH – Step 2.3.2.1: Personal Deterministic Outlier Engine Tests');
   console.log('========================================================================\n');
 
-  await assertTestDatabase(pool);
+  const testServer = await startIsolatedTestServer(app, pool);
+  BASE_URL = testServer.baseUrl;
   await setupTestUsers();
   const client = await pool.connect();
   let passedCount = 0;
@@ -1791,6 +1793,8 @@ async function runTests() {
   } finally {
     client.release();
     await cleanupTestUsers();
+    await testServer.close();
+    await pool.end().catch(() => {});
   }
 }
 

@@ -20,8 +20,9 @@
  */
 
 const assert = require('assert');
+const app = require('../server');
 const pool = require('../db');
-const { assertTestDatabase } = require('./testDbGuard');
+const { startIsolatedTestServer } = require('./testDbGuard');
 const {
   getFinancialHealthScore,
   getMonthEndProjection,
@@ -30,7 +31,7 @@ const {
   calculateBudgetRecommendationsFromMetrics,
 } = require('../services/aiIntelligence.service');
 
-const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
+let BASE_URL = null;
 
 function getIstDateString(date = new Date()) {
   return new Intl.DateTimeFormat('en-CA', {
@@ -126,7 +127,8 @@ async function runTests() {
   console.log('🚀 STS FINTECH - MILESTONE 2: FINANCIAL INTELLIGENCE VERIFICATION SUITE');
   console.log('========================================================================\n');
 
-  await assertTestDatabase(pool);
+  const testServer = await startIsolatedTestServer(app, pool);
+  BASE_URL = testServer.baseUrl;
 
   const timestamp = Date.now();
   const userAEmail = `m2_user_a_${timestamp}@stsfintech.com`;
@@ -713,6 +715,8 @@ async function runTests() {
     } catch (cleanErr) {
       console.warn('Cleanup warning:', cleanErr.message);
     }
+    await testServer.close();
+    await pool.end().catch(() => {});
   }
 }
 

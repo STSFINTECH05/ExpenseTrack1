@@ -13,6 +13,12 @@ const authRoutes = require('./routes/auth.routes');
 const splitsRoutes = require('./routes/splits.routes');
 const aiRoutes = require('./routes/ai.routes');
 const aiMicroserviceRoutes = require('./routes/aiMicroservice.routes');
+const statementsRoutes = require('./routes/statements.routes');
+const { bankAccountsRouter } = require('./routes/statements.routes');
+const {
+  isStorageConfigured,
+  purgeExpiredStatementFiles,
+} = require('./services/statementStorage.service');
 const { getIstTodayString, getIstCurrentTimeString, formatCalendarDate } = require('./utils/istDate');
 
 const isDatabaseConfigured = Boolean(process.env.DATABASE_URL);
@@ -212,6 +218,10 @@ app.use('/api/ai/microservice', aiMicroserviceRoutes);
 
 // Financial Intelligence & Analytics APIs
 app.use('/api/ai', aiRoutes);
+
+// Bank Accounts & Encrypted Statement Upload APIs (Phase 2)
+app.use('/api/bank-accounts', bankAccountsRouter);
+app.use('/api/statements', statementsRoutes);
 
 /**
  * GET /health & GET /api/health
@@ -1144,6 +1154,20 @@ async function startServer() {
           console.warn('[STS FINTECH AI] Startup AI validation warning:', aiErr.message);
         }
       })().catch(() => {});
+
+      if (!isStorageConfigured()) {
+        console.warn('[STS FINTECH] STATEMENT_ENCRYPTION_KEY not configured or invalid; statement upload/unlock will remain disabled until configured.');
+      }
+
+      if (process.env.DATABASE_URL) {
+        purgeExpiredStatementFiles(pool).catch(() => {});
+        const purgeTimer = setInterval(() => {
+          purgeExpiredStatementFiles(pool).catch(() => {});
+        }, 15 * 60 * 1000);
+        if (typeof purgeTimer.unref === 'function') {
+          purgeTimer.unref();
+        }
+      }
     });
 
     return server;

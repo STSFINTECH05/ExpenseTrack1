@@ -47,8 +47,9 @@
  */
 
 const assert = require('assert');
+const app = require('../server');
 const pool = require('../db');
-const { assertTestDatabase, createRandomArgon2Hash } = require('./testDbGuard');
+const { startIsolatedTestServer, createRandomArgon2Hash } = require('./testDbGuard');
 const {
   detectRecurringExpenses,
   normalizeTransactionName,
@@ -76,7 +77,8 @@ const {
   generateFinancialCardsAndSuggestions,
 } = require('../services/aiChatbot.service');
 
-const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
+let BASE_URL = null;
+const registeredHttpUserIds = [];
 
 // Cookie & CSRF jar for HTTP requests
 class SessionClient {
@@ -133,6 +135,13 @@ class SessionClient {
       method: 'POST',
       body: { email, password, name },
     });
+    try {
+      const cloned = res.clone();
+      const json = await cloned.json();
+      if (json && json.user && json.user.id) {
+        registeredHttpUserIds.push(json.user.id);
+      }
+    } catch {}
     await this.refreshCsrf();
     return res;
   }
@@ -179,15 +188,14 @@ async function setupTestUsers() {
 async function cleanupTestUsers() {
   const client = await pool.connect();
   try {
-    for (const uid of [userA, userB]) {
-      if (uid) {
-        await client.query('DELETE FROM ai_pending_actions WHERE user_id = $1', [uid]);
-        await client.query('DELETE FROM finance_records WHERE user_id = $1', [uid]);
-        await client.query('DELETE FROM segregation WHERE user_id = $1', [uid]);
-        await client.query('DELETE FROM ai_chat_messages WHERE user_id = $1', [uid]);
-        await client.query('DELETE FROM ai_conversations WHERE user_id = $1', [uid]);
-        await client.query('DELETE FROM users WHERE id = $1', [uid]);
-      }
+    const allIds = Array.from(new Set([userA, userB, ...registeredHttpUserIds].filter(Boolean)));
+    for (const uid of allIds) {
+      await client.query('DELETE FROM ai_pending_actions WHERE user_id = $1', [uid]);
+      await client.query('DELETE FROM finance_records WHERE user_id = $1', [uid]);
+      await client.query('DELETE FROM segregation WHERE user_id = $1', [uid]);
+      await client.query('DELETE FROM ai_chat_messages WHERE user_id = $1', [uid]);
+      await client.query('DELETE FROM ai_conversations WHERE user_id = $1', [uid]);
+      await client.query('DELETE FROM users WHERE id = $1', [uid]);
     }
   } finally {
     client.release();
@@ -199,7 +207,8 @@ async function runTests() {
   console.log('STS FINTECH – Step 2.3.1.2: Hardened Recurring Expense Engine Test Suite');
   console.log('========================================================================\n');
 
-  await assertTestDatabase(pool);
+  const testServer = await startIsolatedTestServer(app, pool);
+  BASE_URL = testServer.baseUrl;
   await setupTestUsers();
   const client = await pool.connect();
   let passedCount = 0;
@@ -1537,6 +1546,8 @@ async function runTests() {
   } finally {
     client.release();
     await cleanupTestUsers();
+    await testServer.close();
+    await pool.end().catch(() => {});
   }
 }
 

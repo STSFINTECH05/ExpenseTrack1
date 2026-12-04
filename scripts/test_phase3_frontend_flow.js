@@ -5,7 +5,7 @@
 
 const http = require('http');
 
-const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
+let BASE_URL = null;
 
 class SessionClient {
   constructor() {
@@ -108,9 +108,11 @@ async function runTests() {
 
   const ts = Date.now();
   const createdUserIds = [];
+  const app = require('../server');
   const pool = require('../db');
-  const { assertTestDatabase } = require('./testDbGuard');
-  await assertTestDatabase(pool);
+  const { startIsolatedTestServer } = require('./testDbGuard');
+  const testServer = await startIsolatedTestServer(app, pool);
+  BASE_URL = testServer.baseUrl;
 
   try {
     // -------------------------------------------------------------------------
@@ -411,6 +413,7 @@ async function runTests() {
       await pool.query('DELETE FROM users WHERE id = ANY($1::int[])', [createdUserIds]).catch(() => {});
       console.log('🧹 Cleaned up temporary test accounts.');
     }
+    await testServer.close();
     await pool.end();
   }
 }

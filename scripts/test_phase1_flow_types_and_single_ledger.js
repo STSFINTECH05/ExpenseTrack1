@@ -23,11 +23,10 @@
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const assert = require('assert');
-const http = require('http');
 
 const app = require('../server');
 const pool = require('../db');
-const { assertTestDatabase } = require('./testDbGuard');
+const { startIsolatedTestServer } = require('./testDbGuard');
 const { getIstTodayString, addCalendarDays } = require('../utils/istDate');
 const { executeFinancialTool } = require('../services/financialTools.service');
 const { evaluateTransactionAgainstHistory, getRecentSpendingVariance } = require('../services/personalAnomaly.service');
@@ -80,13 +79,9 @@ class HttpAgent {
 }
 
 async function main() {
-  await assertTestDatabase(pool);
   console.log('=== PHASE 1 FLOW TYPES & SINGLE-LEDGER VERIFICATION ===\n');
 
-  const server = http.createServer(app);
-  await new Promise((resolve) => server.listen(0, resolve));
-  const port = server.address().port;
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const { baseUrl, close } = await startIsolatedTestServer(app, pool);
   const agent = new HttpAgent(baseUrl);
 
   let userId = null;
@@ -479,8 +474,7 @@ async function main() {
       await pool.query("DELETE FROM user_sessions WHERE (sess->>'userId') = $1::text;", [String(userId)]).catch(() => {});
       await pool.query('DELETE FROM users WHERE id = $1;', [userId]).catch(() => {});
     }
-    server.closeAllConnections?.();
-    await new Promise((resolve) => server.close(resolve));
+    await close();
     await pool.end();
   }
 }

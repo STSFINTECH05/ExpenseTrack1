@@ -2,8 +2,7 @@ const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const app = require('../server');
 const pool = require('../db');
-const http = require('http');
-const { assertTestDatabase, createRandomArgon2Hash } = require('./testDbGuard');
+const { startIsolatedTestServer, createRandomArgon2Hash } = require('./testDbGuard');
 
 async function cleanTestUsers() {
   const res = await pool.query(
@@ -21,11 +20,7 @@ async function cleanTestUsers() {
 }
 
 async function runTests() {
-  await assertTestDatabase(pool);
-  const server = http.createServer(app);
-  await new Promise((resolve) => server.listen(0, resolve));
-  const port = server.address().port;
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const { baseUrl, port, close } = await startIsolatedTestServer(app, pool);
   console.log('Test server running on port:', port);
 
   class TestAgent {
@@ -459,7 +454,7 @@ async function runTests() {
       await pool.query('DELETE FROM finance_records WHERE id = $1 AND user_id IS NULL', [tempNullFinId]).catch(() => {});
     }
     await cleanTestUsers();
-    server.close();
+    await close();
     await pool.end();
     console.log('Clean up complete. Server stopped.');
   }

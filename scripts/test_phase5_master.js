@@ -13,10 +13,11 @@
  */
 
 const http = require('http');
+const app = require('../server');
 const pool = require('../db');
-const { assertTestDatabase } = require('./testDbGuard');
+const { startIsolatedTestServer } = require('./testDbGuard');
 
-const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
+let BASE_URL = null;
 
 class SessionClient {
   constructor(name = 'Client') {
@@ -145,8 +146,10 @@ async function runPhase5MasterTestSuite() {
   let tempNullSegId = null;
   let tempNullFinId = null;
 
+  let testServer = null;
   try {
-    await assertTestDatabase(pool);
+    testServer = await startIsolatedTestServer(app, pool);
+    BASE_URL = testServer.baseUrl;
     // =========================================================================
     // SECTION 1: MULTI-USER AUTHENTICATION TESTING
     // =========================================================================
@@ -924,6 +927,9 @@ async function runPhase5MasterTestSuite() {
         await pool.query('DELETE FROM payments WHERE user_id = ANY($1::int[])', [createdUserIds]);
         await pool.query('DELETE FROM split_group_members WHERE user_id = ANY($1::int[])', [createdUserIds]);
         await pool.query('DELETE FROM users WHERE id = ANY($1::int[])', [createdUserIds]);
+      }
+      if (testServer) {
+        await testServer.close();
       }
       await pool.end();
       console.log('  ✔ All temporary test groups, financial records, and user accounts cleaned up cleanly.');

@@ -18,8 +18,9 @@
  */
 
 const http = require('http');
+const app = require('../server');
 const pool = require('../db');
-const { assertTestDatabase } = require('./testDbGuard');
+const { startIsolatedTestServer } = require('./testDbGuard');
 const {
   assertGroqUrl,
   getGroqConfig,
@@ -41,7 +42,7 @@ const {
   sanitizeLanguage,
 } = require('../services/aiChatbot.service');
 
-const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
+let BASE_URL = null;
 
 function makeRequest({ method = 'GET', path, headers = {}, body = null, cookie = '' }) {
   return new Promise((resolve, reject) => {
@@ -142,19 +143,12 @@ async function runGroqSuite() {
   console.log('⚡ STS FINTECH - MILESTONE 2 STEP 4.1 GROQCLOUD INTEGRATION TEST SUITE');
   console.log('========================================================================\n');
 
-  let serverInstance = null;
+  let testServer = null;
   const testUserIds = [];
 
   try {
-    await assertTestDatabase(pool);
-    // 0. Ensure server is running
-    const ping = await makeRequest({ path: '/api/auth/csrf' }).catch(() => null);
-    if (!ping || ping.status !== 200) {
-      console.log('ℹ Starting STS Fintech backend server on port 5000...');
-      const app = require('../server');
-      serverInstance = await app.startServer();
-      await new Promise((r) => setTimeout(r, 1000));
-    }
+    testServer = await startIsolatedTestServer(app, pool);
+    BASE_URL = testServer.baseUrl;
 
     // ▶ [TEST 1] Groq Provider Configuration & Health Check Diagnostics
     console.log('▶ [TEST 1] Verifying Groq Provider Configuration & Health Diagnostics...');
@@ -514,8 +508,8 @@ async function runGroqSuite() {
     if (err.stack) console.error(err.stack);
     process.exitCode = 1;
   } finally {
-    if (serverInstance && serverInstance.close) {
-      serverInstance.close();
+    if (testServer) {
+      await testServer.close();
     }
     await pool.end().catch(() => {});
   }

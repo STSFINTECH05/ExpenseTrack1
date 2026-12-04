@@ -6,10 +6,11 @@
  */
 
 const http = require('http');
+const app = require('../server');
 const pool = require('../db');
-const { assertTestDatabase } = require('./testDbGuard');
+const { startIsolatedTestServer } = require('./testDbGuard');
 
-const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
+let BASE_URL = null;
 
 class SessionClient {
   constructor() {
@@ -109,9 +110,16 @@ async function runPhase4Tests() {
   console.log('🧪 STS FINTECH - PHASE 4 SPLIT & COLLECT TEST SUITE');
   console.log('========================================================\n');
 
-  await assertTestDatabase(pool);
+  const testServer = await startIsolatedTestServer(app, pool);
+  BASE_URL = testServer.baseUrl;
 
-  const ts = Date.now();
+  let groupId = null;
+  let userAId = null;
+  let userBId = null;
+  let userCId = null;
+
+  try {
+    const ts = Date.now();
   const emailA = `split_user_a_${ts}@stsfintech.com`;
   const emailB = `split_user_b_${ts}@stsfintech.com`;
   const emailC = `split_user_c_${ts}@stsfintech.com`;
@@ -133,9 +141,9 @@ async function runPhase4Tests() {
     throw new Error('Registration failed for one or more users');
   }
 
-  const userAId = regA.body.user.id;
-  const userBId = regB.body.user.id;
-  const userCId = regC.body.user.id;
+  userAId = regA.body.user.id;
+  userBId = regB.body.user.id;
+  userCId = regC.body.user.id;
   console.log(`  ✔ User A ID: ${userAId}, User B ID: ${userBId}, User C ID: ${userCId}`);
   console.log('✅ STEP 1 PASSED: 3 separate authenticated users created!\n');
 
@@ -394,14 +402,19 @@ async function runPhase4Tests() {
   console.log('  ✔ All 5 split endpoints rejected unauthenticated requests with 401 Unauthorized.');
   console.log('✅ STEP 10 PASSED: Unauthenticated session rejection verified!\n');
 
-  // -------------------------------------------------------------------------
-  // CLEANUP: Clean temporary test accounts
-  // -------------------------------------------------------------------------
-  console.log('🧹 Cleaning up temporary test accounts...');
-  await pool.query('DELETE FROM split_groups WHERE id = $1', [groupId]);
-  await pool.query('DELETE FROM users WHERE id IN ($1, $2, $3)', [userAId, userBId, userCId]);
-  await pool.end();
-  console.log('  ✔ Cleaned up test group and 3 test user accounts.');
+  } finally {
+    console.log('🧹 Cleaning up temporary test accounts...');
+    if (groupId) {
+      await pool.query('DELETE FROM split_groups WHERE id = $1', [groupId]).catch(() => {});
+    }
+    const uids = [userAId, userBId, userCId].filter(Boolean);
+    if (uids.length > 0) {
+      await pool.query('DELETE FROM users WHERE id = ANY($1::int[])', [uids]).catch(() => {});
+    }
+    await testServer.close();
+    await pool.end().catch(() => {});
+    console.log('  ✔ Cleaned up test group and test user accounts.');
+  }
 
   console.log('\n========================================================');
   console.log('🎉 ALL PHASE 4 TESTS PASSED 100% SUCCESSFULLY!');
