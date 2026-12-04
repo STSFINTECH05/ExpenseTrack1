@@ -850,6 +850,8 @@ async function detectRecurringExpenses(userId, options = {}) {
       associated_wallet
     FROM segregation
     WHERE user_id = $1
+      AND COALESCE(excluded_from_totals, FALSE) = FALSE
+      AND COALESCE(flow_type, 'expense') IN ('expense', 'bill')
       AND type IN ('additional_expense', 'fixed_expense', 'bill')
       AND amount > 0
       AND date IS NOT NULL

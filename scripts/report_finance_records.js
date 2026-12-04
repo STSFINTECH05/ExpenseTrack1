@@ -11,18 +11,18 @@ require('dotenv').config();
 const { Pool } = require('pg');
 
 const READERS_AND_WRITERS = {
-  readers: [
-    'ExpenseTrack1/server.js -> GET /api/segregation & GET /api/finance-records (fallback ONLY when segregation returns 0 rows for user_id)',
-    'ExpenseTrack1/server.js -> PUT /api/segregation/:id & PUT /api/finance-records/:id (fallback UPDATE if segregation id did not match)',
-    'ExpenseTrack1/services/actionExecution.service.js -> UPDATE_TRANSACTION & DELETE_TRANSACTION fallback attribute lookup when finance_records.id diverges from segregation.id',
-  ],
-  writers: [
-    'ExpenseTrack1/server.js -> POST /api/segregation & POST /api/finance-records (best-effort dual-write outside transaction)',
-    'ExpenseTrack1/server.js -> PUT /api/segregation/:id & PUT /api/finance-records/:id (best-effort dual-sync update by id)',
-    'ExpenseTrack1/server.js -> DELETE /api/segregation/:id & DELETE /api/finance-records/:id (dual-delete by id)',
-    'ExpenseTrack1/services/actionExecution.service.js -> CREATE_* / UPDATE_TRANSACTION / DELETE_TRANSACTION (transactional dual-write/update/delete)',
+  readers: [],
+  writers: [],
+  removedFromRuntime: [
+    'ExpenseTrack1/server.js -> GET /api/segregation & GET /api/finance-records read fallback removed (reads strictly from segregation)',
+    'ExpenseTrack1/server.js -> POST /api/segregation & POST /api/finance-records dual-write removed',
+    'ExpenseTrack1/server.js -> PUT /api/segregation/:id & PUT /api/finance-records/:id fallback & dual-sync removed',
+    'ExpenseTrack1/server.js -> DELETE /api/segregation/:id & DELETE /api/finance-records/:id dual-delete removed',
+    'ExpenseTrack1/services/actionExecution.service.js -> CREATE_* / UPDATE_TRANSACTION / DELETE_TRANSACTION dual-writes & fallbacks removed',
   ],
   explicitExclusions: [
+    'ExpenseTrack1/server.js -> queries ONLY segregation',
+    'ExpenseTrack1/services/actionExecution.service.js -> writes/updates/deletes ONLY segregation',
     'ExpenseTrack1/services/aiIntelligence.service.js -> queries ONLY segregation',
     'ExpenseTrack1/services/personalAnomaly.service.js -> queries ONLY segregation',
     'ExpenseTrack1/services/recurringExpense.service.js -> queries ONLY segregation',

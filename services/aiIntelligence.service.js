@@ -53,6 +53,8 @@ async function getIncomeSummary(userId, startDate, endDate) {
       COUNT(*)::int AS count
     FROM segregation
     WHERE user_id = $1
+      AND COALESCE(excluded_from_totals, FALSE) = FALSE
+      AND COALESCE(flow_type, 'income') = 'income'
       AND type IN ('additional_income', 'fixed_income')
       AND date >= $2 AND date <= $3;
   `;
@@ -70,6 +72,8 @@ async function getExpenseSummary(userId, startDate, endDate) {
       COUNT(*)::int AS count
     FROM segregation
     WHERE user_id = $1
+      AND COALESCE(excluded_from_totals, FALSE) = FALSE
+      AND COALESCE(flow_type, 'expense') IN ('expense', 'bill')
       AND type IN ('additional_expense', 'fixed_expense', 'bill')
       AND date >= $2 AND date <= $3;
   `;
@@ -121,11 +125,14 @@ async function getDailySpending(userId, startDate, endDate) {
   const query = `
     SELECT
       date::text AS date,
-      COALESCE(SUM(CASE WHEN type IN ('additional_income', 'fixed_income') THEN amount ELSE 0 END), 0)::numeric AS income,
-      COALESCE(SUM(CASE WHEN type IN ('additional_expense', 'fixed_expense', 'bill') THEN amount ELSE 0 END), 0)::numeric AS expense,
+      COALESCE(SUM(CASE WHEN COALESCE(flow_type, 'income') = 'income' AND type IN ('additional_income', 'fixed_income') THEN amount ELSE 0 END), 0)::numeric AS income,
+      COALESCE(SUM(CASE WHEN COALESCE(flow_type, 'expense') IN ('expense', 'bill') AND type IN ('additional_expense', 'fixed_expense', 'bill') THEN amount ELSE 0 END), 0)::numeric AS expense,
       COUNT(*)::int AS count
     FROM segregation
     WHERE user_id = $1
+      AND COALESCE(excluded_from_totals, FALSE) = FALSE
+      AND COALESCE(flow_type, 'expense') IN ('income', 'expense', 'bill')
+      AND type IN ('additional_income', 'fixed_income', 'additional_expense', 'fixed_expense', 'bill')
       AND date >= $2 AND date <= $3
     GROUP BY date
     ORDER BY date ASC;
@@ -175,6 +182,8 @@ async function getSpendingByCategory(userId, startDate, endDate, prevStartDate =
       COUNT(*)::int AS count
     FROM segregation
     WHERE user_id = $1
+      AND COALESCE(excluded_from_totals, FALSE) = FALSE
+      AND COALESCE(flow_type, 'expense') IN ('expense', 'bill')
       AND type IN ('additional_expense', 'fixed_expense', 'bill')
       AND date >= $2 AND date <= $3
     GROUP BY COALESCE(NULLIF(TRIM(category), ''), 'Uncategorized')
@@ -185,7 +194,11 @@ async function getSpendingByCategory(userId, startDate, endDate, prevStartDate =
   const totalExpenseRes = await pool.query(
     `SELECT COALESCE(SUM(amount), 0)::numeric AS total
      FROM segregation
-     WHERE user_id = $1 AND type IN ('additional_expense', 'fixed_expense', 'bill') AND date >= $2 AND date <= $3;`,
+     WHERE user_id = $1
+       AND COALESCE(excluded_from_totals, FALSE) = FALSE
+       AND COALESCE(flow_type, 'expense') IN ('expense', 'bill')
+       AND type IN ('additional_expense', 'fixed_expense', 'bill')
+       AND date >= $2 AND date <= $3;`,
     [userId, startDate, endDate]
   );
   const totalExpense = parseFloat(totalExpenseRes.rows[0]?.total) || 0;
@@ -199,6 +212,8 @@ async function getSpendingByCategory(userId, startDate, endDate, prevStartDate =
         COALESCE(SUM(amount), 0)::numeric AS amount
       FROM segregation
       WHERE user_id = $1
+        AND COALESCE(excluded_from_totals, FALSE) = FALSE
+        AND COALESCE(flow_type, 'expense') IN ('expense', 'bill')
         AND type IN ('additional_expense', 'fixed_expense', 'bill')
         AND date >= $2 AND date <= $3
       GROUP BY COALESCE(NULLIF(TRIM(category), ''), 'Uncategorized');
@@ -323,11 +338,14 @@ async function getMonthlyHistory(userId, monthsBack = 12) {
   const query = `
     SELECT
       TO_CHAR(date, 'YYYY-MM') AS month_key,
-      COALESCE(SUM(CASE WHEN type IN ('additional_income', 'fixed_income') THEN amount ELSE 0 END), 0)::numeric AS income,
-      COALESCE(SUM(CASE WHEN type IN ('additional_expense', 'fixed_expense', 'bill') THEN amount ELSE 0 END), 0)::numeric AS expense,
+      COALESCE(SUM(CASE WHEN COALESCE(flow_type, 'income') = 'income' AND type IN ('additional_income', 'fixed_income') THEN amount ELSE 0 END), 0)::numeric AS income,
+      COALESCE(SUM(CASE WHEN COALESCE(flow_type, 'expense') IN ('expense', 'bill') AND type IN ('additional_expense', 'fixed_expense', 'bill') THEN amount ELSE 0 END), 0)::numeric AS expense,
       COUNT(*)::int AS count
     FROM segregation
     WHERE user_id = $1
+      AND COALESCE(excluded_from_totals, FALSE) = FALSE
+      AND COALESCE(flow_type, 'expense') IN ('income', 'expense', 'bill')
+      AND type IN ('additional_income', 'fixed_income', 'additional_expense', 'fixed_expense', 'bill')
       AND date >= ((CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date - INTERVAL '${monthsBack} months')
     GROUP BY TO_CHAR(date, 'YYYY-MM')
     ORDER BY month_key ASC;
@@ -373,10 +391,13 @@ async function getYearlyComparison(userId, targetYear = null) {
   const monthlyBreakdownQuery = `
     SELECT
       TO_CHAR(date, 'YYYY-MM') AS month_key,
-      COALESCE(SUM(CASE WHEN type IN ('additional_income', 'fixed_income') THEN amount ELSE 0 END), 0)::numeric AS income,
-      COALESCE(SUM(CASE WHEN type IN ('additional_expense', 'fixed_expense', 'bill') THEN amount ELSE 0 END), 0)::numeric AS expense
+      COALESCE(SUM(CASE WHEN COALESCE(flow_type, 'income') = 'income' AND type IN ('additional_income', 'fixed_income') THEN amount ELSE 0 END), 0)::numeric AS income,
+      COALESCE(SUM(CASE WHEN COALESCE(flow_type, 'expense') IN ('expense', 'bill') AND type IN ('additional_expense', 'fixed_expense', 'bill') THEN amount ELSE 0 END), 0)::numeric AS expense
     FROM segregation
     WHERE user_id = $1
+      AND COALESCE(excluded_from_totals, FALSE) = FALSE
+      AND COALESCE(flow_type, 'expense') IN ('income', 'expense', 'bill')
+      AND type IN ('additional_income', 'fixed_income', 'additional_expense', 'fixed_expense', 'bill')
       AND date >= $2 AND date <= $3
     GROUP BY TO_CHAR(date, 'YYYY-MM')
     ORDER BY month_key ASC;
@@ -980,13 +1001,15 @@ async function getMonthEndProjection(userId, options = {}) {
   const todayStr = refDateStr;
   const monthEndStr = `${year}-${String(month).padStart(2, '0')}-${String(totalDaysInMonth).padStart(2, '0')}`;
 
-  // 1. Month-to-date actual expenses up to today (excludes future-dated transactions)
+  // 1. Month-to-date actual expenses up to today (excludes future-dated transactions & neutral flows)
   const actualQuery = `
     SELECT
       COALESCE(SUM(amount), 0)::numeric AS actual_expense,
       COUNT(*)::int AS count
     FROM segregation
     WHERE user_id = $1
+      AND COALESCE(excluded_from_totals, FALSE) = FALSE
+      AND COALESCE(flow_type, 'expense') IN ('expense', 'bill')
       AND type IN ('additional_expense', 'fixed_expense', 'bill')
       AND date >= $2 AND date <= $3;
   `;
@@ -1003,6 +1026,8 @@ async function getMonthEndProjection(userId, options = {}) {
         COUNT(*)::int AS future_count
       FROM segregation
       WHERE user_id = $1
+        AND COALESCE(excluded_from_totals, FALSE) = FALSE
+        AND COALESCE(flow_type, 'expense') IN ('expense', 'bill')
         AND type IN ('additional_expense', 'fixed_expense', 'bill')
         AND date > $2 AND date <= $3;
     `;

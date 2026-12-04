@@ -62,6 +62,15 @@ const VALID_RECORD_TYPES = [
   'bill',
 ];
 
+const NEUTRAL_RECORD_TYPES = [
+  'self_transfer',
+  'refund',
+  'investment',
+  'cc_bill_payment',
+];
+
+const SEARCHABLE_RECORD_TYPES = [...VALID_RECORD_TYPES, ...NEUTRAL_RECORD_TYPES];
+
 // Standard Categories in the Application
 const STANDARD_CATEGORIES = [
   'Food & Dining',
@@ -284,7 +293,7 @@ async function searchUserTransactions(userId, { query = '', amount = null, type 
   const params = [userId];
   let paramIdx = 2;
 
-  if (type && VALID_RECORD_TYPES.includes(type)) {
+  if (type && SEARCHABLE_RECORD_TYPES.includes(type)) {
     conditions.push(`type = $${paramIdx}`);
     params.push(type);
     paramIdx++;
@@ -318,7 +327,7 @@ async function searchUserTransactions(userId, { query = '', amount = null, type 
   }
 
   const sql = `
-    SELECT id, type, name, description, date, time, schedule, category, associated_wallet, amount, created_at
+    SELECT id, type, flow_type, flow_nature, excluded_from_totals, name, description, date, time, schedule, category, associated_wallet, amount, created_at
     FROM segregation
     WHERE ${conditions.join(' AND ')}
     ORDER BY date DESC, created_at DESC
@@ -330,6 +339,7 @@ async function searchUserTransactions(userId, { query = '', amount = null, type 
     ...r,
     amount: parseFloat(r.amount) || 0,
     date: formatCalendarDate(r.date),
+    excluded_from_totals: Boolean(r.excluded_from_totals) || NEUTRAL_RECORD_TYPES.includes(r.flow_type || r.type),
   }));
 }
 

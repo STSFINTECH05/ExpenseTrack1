@@ -213,11 +213,18 @@ async function runTests() {
     // -------------------------------------------------------------------------
     // TEST 13: Duplicate-Counting Protection Check
     // -------------------------------------------------------------------------
-    console.log('▶ [TEST 13] Verifying no duplicate counting between segregation & finance_records...');
+    console.log('▶ [TEST 13] Verifying single-ledger write & zero duplicate counting between segregation & finance_records...');
     const countSeg = await pool.query('SELECT COUNT(*) FROM segregation WHERE user_id = $1;', [userAId]);
     const countFin = await pool.query('SELECT COUNT(*) FROM finance_records WHERE user_id = $1;', [userAId]);
     assert.strictEqual(parseInt(countSeg.rows[0].count, 10), 5);
-    assert.strictEqual(parseInt(countFin.rows[0].count, 10), 5);
+    assert.strictEqual(parseInt(countFin.rows[0].count, 10), 0, 'Single-ledger segregation writes must not dual-write finance_records');
+
+    // Insert an unlinked legacy row into finance_records and verify analytics completely ignores it
+    await pool.query(
+      `INSERT INTO finance_records (type, name, description, date, time, schedule, category, associated_wallet, amount, user_id)
+       VALUES ('additional_expense', 'Legacy Ignored Row', 'Must not count', $2, '10:00', 'One-time', 'General', 'Primary Wallet', 99999, $1);`,
+      [userAId, today]
+    );
 
     const a30d = await clientA.fetch('/api/ai/analytics?period=30d');
     const a30dJson = await a30d.json();

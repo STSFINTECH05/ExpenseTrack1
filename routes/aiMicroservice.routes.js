@@ -258,10 +258,15 @@ async function lookupPersonalMerchantMemory({ userId, sanitizedDescription, dire
         ? ['fixed_income', 'additional_income']
         : ['fixed_expense', 'additional_expense', 'bill'];
 
+    const expectedFlowFilter =
+      direction === 'income' ? "COALESCE(flow_type, 'income') = 'income'" : "COALESCE(flow_type, 'expense') IN ('expense', 'bill')";
+
     const query = `
       SELECT name, description, category
       FROM segregation
       WHERE user_id = $1
+        AND COALESCE(excluded_from_totals, FALSE) = FALSE
+        AND ${expectedFlowFilter}
         AND type = ANY($2::text[])
         AND amount > 0
         AND COALESCE(TRIM(category), '') <> ''
@@ -280,6 +285,9 @@ async function lookupPersonalMerchantMemory({ userId, sanitizedDescription, dire
     let totalMatched = 0;
 
     for (const row of rows) {
+      if (row?.excluded_from_totals === true) {
+        continue;
+      }
       const rowNameClean = stripPiiFromDescription(typeof row?.name === 'string' ? row.name : '');
       const rowDescClean = stripPiiFromDescription(
         typeof row?.description === 'string' ? row.description : ''

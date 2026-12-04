@@ -332,6 +332,35 @@ app.post('/api/payments', authenticate, async (req, res) => {
   }
 });
 
+const NEUTRAL_FLOW_TYPES = ['self_transfer', 'refund', 'investment', 'cc_bill_payment'];
+const ALLOWED_SEGREGATION_TYPES = [
+  'additional_income',
+  'additional_expense',
+  'fixed_income',
+  'fixed_expense',
+  'bill',
+  ...NEUTRAL_FLOW_TYPES,
+];
+const ALLOWED_CLIENT_SOURCE_TYPES = ['manual', 'sms_parser', 'ai_assistant'];
+
+function normalizeCashWithdrawalInput({ type, flow_type: flowType, category }) {
+  const rawType = typeof type === 'string' ? type.trim().toLowerCase() : '';
+  const rawFlowType = typeof flowType === 'string' ? flowType.trim().toLowerCase() : '';
+  const rawCategory = typeof category === 'string' ? category.trim() : '';
+
+  if (rawType === 'cash_withdrawal' || rawFlowType === 'cash_withdrawal') {
+    return {
+      normalizedType: 'additional_expense',
+      normalizedCategory: rawCategory && rawCategory.toLowerCase() !== 'general' ? rawCategory : 'Cash Withdrawal',
+    };
+  }
+
+  return {
+    normalizedType: type,
+    normalizedCategory: rawCategory || 'General',
+  };
+}
+
 /**
  * GET /api/segregation & GET /api/finance-records
  * Retrieve finance segregation records for the authenticated user
@@ -342,40 +371,24 @@ app.get(['/api/segregation', '/api/finance-records'], authenticate, async (req, 
     const { type } = req.query;
 
     const selectSegregation = type
-      ? `SELECT id, type, name, description, date, time, schedule, category, associated_wallet, wallet_id, amount, user_id, created_at
+      ? `SELECT id, type, flow_type, flow_nature, excluded_from_totals, source_type, is_user_edited, name, description, date, time, schedule, category, associated_wallet, wallet_id, amount, user_id, created_at
          FROM segregation
          WHERE user_id = $1 AND type = $2
          ORDER BY date DESC, created_at DESC;`
-      : `SELECT id, type, name, description, date, time, schedule, category, associated_wallet, wallet_id, amount, user_id, created_at
+      : `SELECT id, type, flow_type, flow_nature, excluded_from_totals, source_type, is_user_edited, name, description, date, time, schedule, category, associated_wallet, wallet_id, amount, user_id, created_at
          FROM segregation
          WHERE user_id = $1
          ORDER BY date DESC, created_at DESC;`;
 
     const params = type ? [userId, type] : [userId];
-    let result = await pool.query(selectSegregation, params);
-
-    // If segregation table has no records for this user, check finance_records scoped to user
-    if (!result.rows || result.rows.length === 0) {
-      const selectFinance = type
-        ? `SELECT id, type, name, description, date, time, schedule, category, associated_wallet, wallet_id, amount, user_id, created_at
-           FROM finance_records
-           WHERE user_id = $1 AND type = $2
-           ORDER BY date DESC, created_at DESC;`
-        : `SELECT id, type, name, description, date, time, schedule, category, associated_wallet, wallet_id, amount, user_id, created_at
-           FROM finance_records
-           WHERE user_id = $1
-           ORDER BY date DESC, created_at DESC;`;
-      const finResult = await pool.query(selectFinance, params);
-      if (finResult.rows && finResult.rows.length > 0) {
-        result = finResult;
-      }
-    }
+    const result = await pool.query(selectSegregation, params);
 
     const rows = result.rows || [];
     const formattedRows = rows.map((row) => ({
       ...row,
       amount: parseFloat(row.amount) || 0,
       date: formatCalendarDate(row.date),
+      excluded_from_totals: Boolean(row.excluded_from_totals) || NEUTRAL_FLOW_TYPES.includes(row.flow_type || row.type),
     }));
 
     const uniqueRows = Array.from(new Map(formattedRows.map((item) => [item.id || item.name, item])).values());
@@ -405,6 +418,7 @@ app.post(['/api/segregation', '/api/finance-records'], authenticate, async (req,
     const userId = req.user.id;
     const {
       type,
+      flow_type,
       name,
       description = '',
       date,
@@ -413,13 +427,19 @@ app.post(['/api/segregation', '/api/finance-records'], authenticate, async (req,
       category = 'General',
       associated_wallet = 'Primary Wallet',
       amount = 0,
+      source_type,
     } = req.body;
 
-    const errors = [];
-    const validTypes = ['additional_income', 'additional_expense', 'fixed_income', 'fixed_expense', 'bill'];
+    const { normalizedType, normalizedCategory } = normalizeCashWithdrawalInput({
+      type,
+      flow_type,
+      category,
+    });
 
-    if (!type || !validTypes.includes(type)) {
-      errors.push(`Type is required and must be one of: ${validTypes.join(', ')}.`);
+    const errors = [];
+
+    if (!normalizedType || !ALLOWED_SEGREGATION_TYPES.includes(normalizedType)) {
+      errors.push(`Type is required and must be one of: ${ALLOWED_SEGREGATION_TYPES.join(', ')}, cash_withdrawal.`);
     }
 
     if (!name || typeof name !== 'string' || name.trim().length === 0) {
@@ -441,40 +461,39 @@ app.post(['/api/segregation', '/api/finance-records'], authenticate, async (req,
 
     const cleanDate = date || getIstTodayString();
     const cleanTime = time || getIstCurrentTimeString();
+    const cleanSourceType =
+      typeof source_type === 'string' && ALLOWED_CLIENT_SOURCE_TYPES.includes(source_type.trim())
+        ? source_type.trim()
+        : 'manual';
 
     const insertParams = [
-      type,
+      normalizedType,
       name.trim(),
       description.trim(),
       cleanDate,
       cleanTime,
       schedule,
-      category,
+      normalizedCategory,
       associated_wallet,
       numericAmount,
       userId,
+      cleanSourceType,
     ];
 
     const insertSegregationQuery = `
-      INSERT INTO segregation (type, name, description, date, time, schedule, category, associated_wallet, amount, user_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-      RETURNING id, type, name, description, date, time, schedule, category, associated_wallet, amount, user_id, created_at;
+      INSERT INTO segregation (type, name, description, date, time, schedule, category, associated_wallet, amount, user_id, source_type)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      RETURNING id, type, flow_type, flow_nature, excluded_from_totals, source_type, is_user_edited, name, description, date, time, schedule, category, associated_wallet, amount, user_id, created_at;
     `;
     const result = await pool.query(insertSegregationQuery, insertParams);
-
-    // Dual-write to finance_records for consistency
-    try {
-      const insertFinanceQuery = `
-        INSERT INTO finance_records (type, name, description, date, time, schedule, category, associated_wallet, amount, user_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);
-      `;
-      await pool.query(insertFinanceQuery, insertParams);
-    } catch (e) {}
 
     const createdRecord = {
       ...result.rows[0],
       amount: parseFloat(result.rows[0].amount),
       date: formatCalendarDate(result.rows[0].date),
+      excluded_from_totals:
+        Boolean(result.rows[0].excluded_from_totals) ||
+        NEUTRAL_FLOW_TYPES.includes(result.rows[0].flow_type || result.rows[0].type),
     };
 
     return res.status(201).json({
@@ -511,6 +530,8 @@ app.put(['/api/segregation/:id', '/api/finance-records/:id'], authenticate, asyn
     }
 
     const {
+      type,
+      flow_type,
       name,
       description = '',
       date,
@@ -536,6 +557,22 @@ app.put(['/api/segregation/:id', '/api/finance-records/:id'], authenticate, asyn
       });
     }
 
+    const hasTypeUpdate =
+      (typeof type === 'string' && type.trim() !== '') ||
+      (typeof flow_type === 'string' && flow_type.trim() !== '');
+    const { normalizedType, normalizedCategory } = normalizeCashWithdrawalInput({
+      type,
+      flow_type,
+      category,
+    });
+
+    if (hasTypeUpdate && !ALLOWED_SEGREGATION_TYPES.includes(normalizedType)) {
+      return res.status(400).json({
+        success: false,
+        message: `Type must be one of: ${ALLOWED_SEGREGATION_TYPES.join(', ')}, cash_withdrawal.`,
+      });
+    }
+
     const cleanDate = date || getIstTodayString();
     const cleanTime = time || getIstCurrentTimeString();
 
@@ -545,41 +582,31 @@ app.put(['/api/segregation/:id', '/api/finance-records/:id'], authenticate, asyn
       cleanDate,
       cleanTime,
       schedule,
-      category,
+      normalizedCategory,
       associated_wallet,
       numericAmount,
+      hasTypeUpdate ? normalizedType : null,
       recordId,
       userId,
     ];
 
     const updateSegQuery = `
       UPDATE segregation
-      SET name = $1, description = $2, date = $3, time = $4, schedule = $5, category = $6, associated_wallet = $7, amount = $8
-      WHERE id = $9 AND user_id = $10
-      RETURNING id, type, name, description, date, time, schedule, category, associated_wallet, amount, user_id, created_at;
+      SET name = $1,
+          description = $2,
+          date = $3,
+          time = $4,
+          schedule = $5,
+          category = $6,
+          associated_wallet = $7,
+          amount = $8,
+          type = COALESCE($9, type),
+          is_user_edited = TRUE,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = $10 AND user_id = $11
+      RETURNING id, type, flow_type, flow_nature, excluded_from_totals, source_type, is_user_edited, name, description, date, time, schedule, category, associated_wallet, amount, user_id, created_at;
     `;
-    let result = await pool.query(updateSegQuery, updateParams);
-
-    // Also update finance_records if segregation was not matched
-    if (!result.rows || result.rows.length === 0) {
-      const updateFinQuery = `
-        UPDATE finance_records
-        SET name = $1, description = $2, date = $3, time = $4, schedule = $5, category = $6, associated_wallet = $7, amount = $8
-        WHERE id = $9 AND user_id = $10
-        RETURNING id, type, name, description, date, time, schedule, category, associated_wallet, amount, user_id, created_at;
-      `;
-      result = await pool.query(updateFinQuery, updateParams);
-    } else {
-      // Dual-sync update to finance_records
-      try {
-        const updateFinQuery = `
-          UPDATE finance_records
-          SET name = $1, description = $2, date = $3, time = $4, schedule = $5, category = $6, associated_wallet = $7, amount = $8
-          WHERE id = $9 AND user_id = $10;
-        `;
-        await pool.query(updateFinQuery, updateParams);
-      } catch (e) {}
-    }
+    const result = await pool.query(updateSegQuery, updateParams);
 
     if (!result.rows || result.rows.length === 0) {
       return res.status(404).json({
@@ -592,6 +619,9 @@ app.put(['/api/segregation/:id', '/api/finance-records/:id'], authenticate, asyn
       ...result.rows[0],
       amount: parseFloat(result.rows[0].amount),
       date: formatCalendarDate(result.rows[0].date),
+      excluded_from_totals:
+        Boolean(result.rows[0].excluded_from_totals) ||
+        NEUTRAL_FLOW_TYPES.includes(result.rows[0].flow_type || result.rows[0].type),
     };
 
     return res.status(200).json({
@@ -628,9 +658,8 @@ app.delete(['/api/segregation/:id', '/api/finance-records/:id'], authenticate, a
     }
 
     const delSeg = await pool.query('DELETE FROM segregation WHERE id = $1 AND user_id = $2 RETURNING id;', [recordId, userId]);
-    const delFin = await pool.query('DELETE FROM finance_records WHERE id = $1 AND user_id = $2 RETURNING id;', [recordId, userId]);
 
-    if ((!delSeg.rows || delSeg.rows.length === 0) && (!delFin.rows || delFin.rows.length === 0)) {
+    if (!delSeg.rows || delSeg.rows.length === 0) {
       return res.status(404).json({
         success: false,
         message: 'Finance record not found.',
@@ -942,19 +971,25 @@ app.get(['/api/dashboard/summary', '/api/summary'], authenticate, async (req, re
   try {
     const userId = req.user.id;
 
-    // Total income from segregation
+    // Total income from segregation (excludes neutral flow types)
     const incomeRes = await pool.query(
       `SELECT COALESCE(SUM(amount), 0) AS total_income
        FROM segregation
-       WHERE user_id = $1 AND type IN ('additional_income', 'fixed_income');`,
+       WHERE user_id = $1
+         AND COALESCE(excluded_from_totals, FALSE) = FALSE
+         AND COALESCE(flow_type, 'income') = 'income'
+         AND type IN ('additional_income', 'fixed_income');`,
       [userId]
     );
 
-    // Total expense from segregation
+    // Total expense from segregation (excludes neutral flow types)
     const expenseRes = await pool.query(
       `SELECT COALESCE(SUM(amount), 0) AS total_expense
        FROM segregation
-       WHERE user_id = $1 AND type IN ('additional_expense', 'fixed_expense', 'bill');`,
+       WHERE user_id = $1
+         AND COALESCE(excluded_from_totals, FALSE) = FALSE
+         AND COALESCE(flow_type, 'expense') IN ('expense', 'bill')
+         AND type IN ('additional_expense', 'fixed_expense', 'bill');`,
       [userId]
     );
 
