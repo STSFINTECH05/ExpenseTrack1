@@ -24,6 +24,13 @@
  */
 
 const pool = require('../db');
+const {
+  getIstTodayString,
+  getIstCurrentTimeString,
+  formatCalendarDate,
+  addCalendarDays,
+  getDaysInCalendarMonth,
+} = require('../utils/istDate');
 
 // Canonical Intent Identifiers
 const SUPPORTED_INTENTS = [
@@ -159,9 +166,11 @@ const TRANSACTION_INTENT_TOOL_DEFINITION = {
  * @param {string} rawDate
  * @returns {{ valid: boolean, date: string|null, reason?: string, isDefault?: boolean }}
  */
-function validateCalendarDate(rawDate) {
+function validateCalendarDate(rawDate, options = {}) {
+  const refNow = options.now || new Date();
+  const todayStr = getIstTodayString(refNow);
+
   if (rawDate === null || rawDate === undefined || (typeof rawDate === 'string' && rawDate.trim() === '')) {
-    const todayStr = new Date().toISOString().split('T')[0];
     return { valid: true, date: todayStr, isDefault: true };
   }
 
@@ -170,16 +179,12 @@ function validateCalendarDate(rawDate) {
   }
 
   const trimmed = rawDate.trim().toLowerCase();
-  const today = new Date();
-  const todayStr = today.toISOString().split('T')[0];
 
   if (trimmed === 'today' || trimmed === 'innikku' || trimmed === 'aaj') {
     return { valid: true, date: todayStr };
   }
   if (trimmed === 'yesterday' || trimmed === 'nethu' || trimmed === 'kal') {
-    const yest = new Date(today);
-    yest.setDate(yest.getDate() - 1);
-    return { valid: true, date: yest.toISOString().split('T')[0] };
+    return { valid: true, date: addCalendarDays(todayStr, -1) };
   }
 
   const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -195,8 +200,7 @@ function validateCalendarDate(rawDate) {
     return { valid: false, date: null, reason: `Invalid month "${match[2]}". Month must be between 01 and 12.` };
   }
 
-  // Passing 1-based month to Date.UTC(year, month, 0) gives the last day of that month for that year
-  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const daysInMonth = getDaysInCalendarMonth(year, month);
   if (day < 1 || day > daysInMonth) {
     return {
       valid: false,
@@ -216,9 +220,9 @@ function validateCalendarDate(rawDate) {
  * @param {string} rawTime
  * @returns {{ valid: boolean, time: string|null, reason?: string, isDefault?: boolean }}
  */
-function validateTime(rawTime) {
+function validateTime(rawTime, options = {}) {
   if (rawTime === null || rawTime === undefined || (typeof rawTime === 'string' && rawTime.trim() === '')) {
-    const defaultTime = new Date().toTimeString().slice(0, 5);
+    const defaultTime = getIstCurrentTimeString(options.now);
     return { valid: true, time: defaultTime, isDefault: true };
   }
 
@@ -325,7 +329,7 @@ async function searchUserTransactions(userId, { query = '', amount = null, type 
   return (res.rows || []).map((r) => ({
     ...r,
     amount: parseFloat(r.amount) || 0,
-    date: r.date ? (typeof r.date === 'string' ? r.date.split('T')[0] : new Date(r.date).toISOString().split('T')[0]) : null,
+    date: formatCalendarDate(r.date),
   }));
 }
 
@@ -492,8 +496,8 @@ async function validateAndProposeIntent(userId, rawArgs = {}) {
       };
     }
 
-    // Validate calendar date if provided
-    let dateStr = new Date().toISOString().split('T')[0];
+    // Validate calendar date if provided (defaults to Asia/Kolkata today)
+    let dateStr = getIstTodayString();
     if (args.date !== undefined && args.date !== null && String(args.date).trim() !== '') {
       const dateVal = validateCalendarDate(args.date);
       if (!dateVal.valid) {
@@ -510,8 +514,8 @@ async function validateAndProposeIntent(userId, rawArgs = {}) {
       dateStr = dateVal.date;
     }
 
-    // Validate time if provided
-    let timeStr = new Date().toTimeString().slice(0, 5);
+    // Validate time if provided (defaults to Asia/Kolkata HH:mm)
+    let timeStr = getIstCurrentTimeString();
     if (args.time !== undefined && args.time !== null && String(args.time).trim() !== '') {
       const timeVal = validateTime(args.time);
       if (!timeVal.valid) {
@@ -609,7 +613,7 @@ async function validateAndProposeIntent(userId, rawArgs = {}) {
           id: match.id,
           name: match.name,
           amount: parseFloat(match.amount),
-          date: match.date ? (typeof match.date === 'string' ? match.date.split('T')[0] : match.date.toISOString().split('T')[0]) : null,
+          date: formatCalendarDate(match.date),
           category: match.category,
         },
         actionProposal: {
@@ -618,7 +622,7 @@ async function validateAndProposeIntent(userId, rawArgs = {}) {
           target_transaction_id: match.id,
           name: match.name,
           amount: parseFloat(match.amount),
-          date: match.date ? (typeof match.date === 'string' ? match.date.split('T')[0] : match.date.toISOString().split('T')[0]) : null,
+          date: formatCalendarDate(match.date),
           requires_confirmation: true,
         },
         message: `Deletion proposal prepared for transaction #${match.id} ("${match.name}", ₹${match.amount}). Awaiting confirmation.`,

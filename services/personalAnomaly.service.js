@@ -32,6 +32,9 @@ const {
   detectRecurringExpenses,
   normalizeTransactionName,
 } = require('./recurringExpense.service');
+const {
+  getIstTodayString,
+} = require('../utils/istDate');
 
 // =============================================================================
 // Configuration Constants
@@ -68,7 +71,7 @@ function parseUTCDate(dateInput) {
   if (!dateInput) return null;
   if (dateInput instanceof Date) {
     if (Number.isNaN(dateInput.getTime())) return null;
-    return new Date(Date.UTC(dateInput.getUTCFullYear(), dateInput.getUTCMonth(), dateInput.getUTCDate(), 12, 0, 0));
+    return new Date(Date.UTC(dateInput.getFullYear(), dateInput.getMonth(), dateInput.getDate(), 12, 0, 0));
   }
   if (typeof dateInput !== 'string') return null;
 
@@ -916,8 +919,7 @@ async function getRecentSpendingVariance(userId, options = {}) {
   const limit = Math.min(Math.max(1, parseInt(options.limit, 10) || 10), 50);
   const lookbackDays = Math.min(Math.max(1, parseInt(options.lookbackDays, 10) || 30), 365);
 
-  const now = new Date();
-  const endDateStr = formatUTCDate(now);
+  const endDateStr = getIstTodayString(options.now);
   const startDateStr = addDays(endDateStr, -lookbackDays);
 
   const query = `

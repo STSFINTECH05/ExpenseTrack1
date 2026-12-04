@@ -26,6 +26,7 @@
  */
 
 const pool = require('../db');
+const { getIstTodayString } = require('../utils/istDate');
 
 // Default configuration constants
 const DEFAULT_AMOUNT_TOLERANCE_PCT = 5.0; // ±5% relative to median
@@ -791,9 +792,8 @@ function analyzeContiguousRecurrenceSequence(sortedItems, referenceNow) {
  * @param {Array<{ dateObj: Date, amount: number }>} txList
  * @returns {{ cadenceKey: string, matchedIntervals: number[], avgIntervalDays: number } | null}
  */
-function detectCadenceFromIntervals(txList) {
-  const now = new Date();
-  const refNow = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 12, 0, 0));
+function detectCadenceFromIntervals(txList, now = new Date()) {
+  const refNow = parseUTCDate(getIstTodayString(now));
   const res = analyzeContiguousRecurrenceSequence(txList, refNow);
   if (!res) return null;
 
@@ -829,12 +829,10 @@ async function detectRecurringExpenses(userId, options = {}) {
     Math.max(1.0, parseFloat(options.amountTolerancePct) || DEFAULT_AMOUNT_TOLERANCE_PCT)
   );
 
-  const realNow = new Date();
-  const utcNow = new Date(Date.UTC(realNow.getUTCFullYear(), realNow.getUTCMonth(), realNow.getUTCDate(), 12, 0, 0));
-
+  const endDateStr = getIstTodayString(options.now);
+  const utcNow = parseUTCDate(endDateStr);
   const startDate = new Date(Date.UTC(utcNow.getUTCFullYear(), utcNow.getUTCMonth(), utcNow.getUTCDate() - lookbackDays, 12, 0, 0));
   const startDateStr = formatUTCDate(startDate);
-  const endDateStr = formatUTCDate(utcNow);
 
   // 1. Fetch user expenses strictly from `segregation` ledger
   // Excludes incomes, strictly filters by user_id and valid dates

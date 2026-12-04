@@ -28,6 +28,10 @@ const {
 const {
   detectRecurringExpenses,
 } = require('./recurringExpense.service');
+const {
+  getIstTodayString,
+  addCalendarDays,
+} = require('../utils/istDate');
 
 // Supported language codes
 const SUPPORTED_LANGUAGES = ['en-IN', 'ta-IN', 'hi-IN'];
@@ -296,16 +300,9 @@ function sanitizeRecurringPayload(recurringData = {}) {
       ) / 100
   );
 
-  // Compute upcoming 30-day UTC window commitments
-  const now = new Date();
-  const todayStr = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(
-    now.getUTCDate()
-  ).padStart(2, '0')}`;
-  const endObj = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 30));
-  const endStr = `${endObj.getUTCFullYear()}-${String(endObj.getUTCMonth() + 1).padStart(
-    2,
-    '0'
-  )}-${String(endObj.getUTCDate()).padStart(2, '0')}`;
+  // Compute upcoming 30-day Asia/Kolkata window commitments
+  const todayStr = getIstTodayString();
+  const endStr = addCalendarDays(todayStr, 30);
 
   const allActive = [
     ...declaredFixed,

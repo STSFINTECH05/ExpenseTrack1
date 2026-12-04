@@ -13,6 +13,7 @@ const authRoutes = require('./routes/auth.routes');
 const splitsRoutes = require('./routes/splits.routes');
 const aiRoutes = require('./routes/ai.routes');
 const aiMicroserviceRoutes = require('./routes/aiMicroservice.routes');
+const { getIstTodayString, getIstCurrentTimeString, formatCalendarDate } = require('./utils/istDate');
 
 const isDatabaseConfigured = Boolean(process.env.DATABASE_URL);
 
@@ -374,11 +375,7 @@ app.get(['/api/segregation', '/api/finance-records'], authenticate, async (req, 
     const formattedRows = rows.map((row) => ({
       ...row,
       amount: parseFloat(row.amount) || 0,
-      date: row.date
-        ? typeof row.date === 'string'
-          ? row.date.split('T')[0]
-          : new Date(row.date).toISOString().split('T')[0]
-        : null,
+      date: formatCalendarDate(row.date),
     }));
 
     const uniqueRows = Array.from(new Map(formattedRows.map((item) => [item.id || item.name, item])).values());
@@ -442,8 +439,8 @@ app.post(['/api/segregation', '/api/finance-records'], authenticate, async (req,
       });
     }
 
-    const cleanDate = date || new Date().toISOString().split('T')[0];
-    const cleanTime = time || new Date().toTimeString().slice(0, 5);
+    const cleanDate = date || getIstTodayString();
+    const cleanTime = time || getIstCurrentTimeString();
 
     const insertParams = [
       type,
@@ -477,6 +474,7 @@ app.post(['/api/segregation', '/api/finance-records'], authenticate, async (req,
     const createdRecord = {
       ...result.rows[0],
       amount: parseFloat(result.rows[0].amount),
+      date: formatCalendarDate(result.rows[0].date),
     };
 
     return res.status(201).json({
@@ -538,8 +536,8 @@ app.put(['/api/segregation/:id', '/api/finance-records/:id'], authenticate, asyn
       });
     }
 
-    const cleanDate = date || new Date().toISOString().split('T')[0];
-    const cleanTime = time || new Date().toTimeString().slice(0, 5);
+    const cleanDate = date || getIstTodayString();
+    const cleanTime = time || getIstCurrentTimeString();
 
     const updateParams = [
       name.trim(),
@@ -593,11 +591,7 @@ app.put(['/api/segregation/:id', '/api/finance-records/:id'], authenticate, asyn
     const updatedRecord = {
       ...result.rows[0],
       amount: parseFloat(result.rows[0].amount),
-      date: result.rows[0].date
-        ? typeof result.rows[0].date === 'string'
-          ? result.rows[0].date.split('T')[0]
-          : new Date(result.rows[0].date).toISOString().split('T')[0]
-        : null,
+      date: formatCalendarDate(result.rows[0].date),
     };
 
     return res.status(200).json({

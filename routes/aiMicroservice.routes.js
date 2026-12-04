@@ -26,6 +26,7 @@ const pool = require('../db');
 const authenticate = require('../middleware/authenticate');
 const aiMicroserviceClient = require('../services/aiMicroserviceClient.service');
 const { normalizeTransactionName } = require('../services/recurringExpense.service');
+const { getIstTodayString } = require('../utils/istDate');
 
 // Strict identifier pattern for safe log emission (prevents CRLF log injection)
 const SAFE_IDENTIFIER_REGEX = /^[A-Z0-9_]{1,64}$/;
@@ -503,8 +504,8 @@ router.post('/suggest-category', suggestCategoryLimiter, authenticate, async (re
       amountInr = parsedAmount;
     }
 
-    // 4. Validate transaction_date (strict YYYY-MM-DD, defaulting to today)
-    let transactionDate = new Date().toISOString().slice(0, 10);
+    // 4. Validate transaction_date (strict YYYY-MM-DD, defaulting to today in Asia/Kolkata)
+    let transactionDate = getIstTodayString();
     if (body.transaction_date !== undefined && body.transaction_date !== null && body.transaction_date !== '') {
       const trimmedDate = typeof body.transaction_date === 'string' ? body.transaction_date.trim() : '';
       if (!isValidIsoCalendarDate(trimmedDate)) {
