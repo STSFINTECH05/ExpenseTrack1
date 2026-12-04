@@ -109,6 +109,8 @@ async function runTests() {
   const ts = Date.now();
   const createdUserIds = [];
   const pool = require('../db');
+  const { assertTestDatabase } = require('./testDbGuard');
+  await assertTestDatabase(pool);
 
   try {
     // -------------------------------------------------------------------------

@@ -8,6 +8,7 @@
 
 const assert = require('assert');
 const pool = require('../db');
+const { assertTestDatabase, createRandomArgon2Hash } = require('./testDbGuard');
 const {
   evaluateTransactionAgainstHistory,
   getRecentSpendingVariance,
@@ -121,19 +122,21 @@ async function setupTestUsers() {
   const client = await pool.connect();
   try {
     const ts = Date.now();
+    const hashA = await createRandomArgon2Hash();
     const resA = await client.query(
       `INSERT INTO users (full_name, name, email, password_hash)
-       VALUES ('Personal Anomaly User A', 'User A', $1, 'hash123')
+       VALUES ('Personal Anomaly User A', 'User A', $1, $2)
        RETURNING id`,
-      [`anomaly_test_a_${ts}@stsfintech.com`]
+      [`anomaly_test_a_${ts}@stsfintech.com`, hashA]
     );
     userA = resA.rows[0].id;
 
+    const hashB = await createRandomArgon2Hash();
     const resB = await client.query(
       `INSERT INTO users (full_name, name, email, password_hash)
-       VALUES ('Personal Anomaly User B', 'User B', $1, 'hash123')
+       VALUES ('Personal Anomaly User B', 'User B', $1, $2)
        RETURNING id`,
-      [`anomaly_test_b_${ts}@stsfintech.com`]
+      [`anomaly_test_b_${ts}@stsfintech.com`, hashB]
     );
     userB = resB.rows[0].id;
   } finally {
@@ -164,6 +167,7 @@ async function runTests() {
   console.log('STS FINTECH – Step 2.3.2.1: Personal Deterministic Outlier Engine Tests');
   console.log('========================================================================\n');
 
+  await assertTestDatabase(pool);
   await setupTestUsers();
   const client = await pool.connect();
   let passedCount = 0;

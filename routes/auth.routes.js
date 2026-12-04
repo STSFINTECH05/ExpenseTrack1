@@ -175,7 +175,7 @@ router.post('/login', loginLimiter, async (req, res, next) => {
 
     const user = result.rows[0];
 
-    if (!user || !user.is_active) {
+    if (!user || user.is_active !== true) {
       return res.status(401).json({
         success: false,
         message: 'Invalid email or password.',
@@ -183,16 +183,9 @@ router.post('/login', loginLimiter, async (req, res, next) => {
     }
 
     let isPasswordValid = false;
-    let needsHashUpgrade = false;
     try {
       if (typeof user.password_hash === 'string' && user.password_hash.startsWith('$argon2')) {
         isPasswordValid = await argon2.verify(user.password_hash, parsed.data.password);
-      } else {
-        // Legacy seeded account verification — upgrade to salted argon2id immediately upon match
-        isPasswordValid = user.password_hash === parsed.data.password;
-        if (isPasswordValid) {
-          needsHashUpgrade = true;
-        }
       }
     } catch (e) {
       isPasswordValid = false;
@@ -203,14 +196,6 @@ router.post('/login', loginLimiter, async (req, res, next) => {
         success: false,
         message: 'Invalid email or password.',
       });
-    }
-
-    if (needsHashUpgrade) {
-      const upgradedHash = await argon2.hash(parsed.data.password, { type: argon2.argon2id });
-      await pool.query(
-        `UPDATE users SET password_hash = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
-        [upgradedHash, user.id]
-      );
     }
 
     await regenerateSession(req);
@@ -279,7 +264,7 @@ router.post('/change-password', authenticate, passwordChangeLimiter, async (req,
       [req.user.id]
     );
     const user = userRes.rows[0];
-    if (!user || !user.is_active) {
+    if (!user || user.is_active !== true) {
       return res.status(401).json({
         success: false,
         message: 'Authentication required.',
@@ -290,8 +275,6 @@ router.post('/change-password', authenticate, passwordChangeLimiter, async (req,
     try {
       if (typeof user.password_hash === 'string' && user.password_hash.startsWith('$argon2')) {
         isCurrentValid = await argon2.verify(user.password_hash, currentPassword);
-      } else {
-        isCurrentValid = user.password_hash === currentPassword;
       }
     } catch {
       isCurrentValid = false;

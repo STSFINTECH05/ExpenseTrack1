@@ -38,6 +38,7 @@ const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 const pool = require('../db');
+const { assertTestDatabase, createRandomArgon2Hash } = require('./testDbGuard');
 const {
   SUPPORTED_INTENTS,
   INTENT_TO_RECORD_TYPE,
@@ -100,6 +101,8 @@ async function runTestSuite() {
   let passedTests = 0;
   const totalTests = 25; // 15 core + 10 Step 2.2 tests
 
+  await assertTestDatabase(pool);
+
   // -------------------------------------------------------------------------
   // Baseline: Capture Database Row Counts (Pre-Test Snapshot)
   // -------------------------------------------------------------------------
@@ -122,10 +125,12 @@ async function runTestSuite() {
     if (userRes.rows.length > 0) {
       testUserId = userRes.rows[0].id;
     } else {
+      const hashA = await createRandomArgon2Hash();
       const newUser = await pool.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Intent Test User', 'Intent Test User', 'intent_test_user@stsfintech.com', 'dummy_hash')
-         RETURNING id;`
+         VALUES ('Intent Test User', 'Intent Test User', 'intent_test_user@stsfintech.com', $1)
+         RETURNING id;`,
+        [hashA]
       );
       testUserId = newUser.rows[0].id;
     }
@@ -137,10 +142,12 @@ async function runTestSuite() {
     if (userBRes.rows.length > 0) {
       testUserBId = userBRes.rows[0].id;
     } else {
+      const hashB = await createRandomArgon2Hash();
       const newUserB = await pool.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Intent User B', 'Intent User B', 'intent_user_b@stsfintech.com', 'dummy_hash')
-         RETURNING id;`
+         VALUES ('Intent User B', 'Intent User B', 'intent_user_b@stsfintech.com', $1)
+         RETURNING id;`,
+        [hashB]
       );
       testUserBId = newUserB.rows[0].id;
     }
@@ -568,10 +575,12 @@ async function runTestSuite() {
     // -------------------------------------------------------------------------
     console.log('▶ [TEST A] Verifying amount-only delete does NOT select an unrelated single record (M-1 fix)...');
     // Setup isolated user with exactly 1 unrelated transaction of ₹80,000 (Salary)
+    const singleHash = await createRandomArgon2Hash();
     const singleUserRes = await pool.query(
       `INSERT INTO users (full_name, name, email, password_hash)
-       VALUES ('Single Tx User', 'Single Tx User', 'single_unrelated_${Date.now()}@stsfintech.com', 'dummy_hash')
-       RETURNING id;`
+       VALUES ('Single Tx User', 'Single Tx User', $1, $2)
+       RETURNING id;`,
+      [`single_unrelated_${Date.now()}@stsfintech.com`, singleHash]
     );
     const singleUserId = singleUserRes.rows[0].id;
 

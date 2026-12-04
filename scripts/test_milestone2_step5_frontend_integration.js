@@ -22,8 +22,9 @@
 
 const http = require('http');
 const pool = require('../db');
+const { assertTestDatabase } = require('./testDbGuard');
 
-const BASE_URL = 'http://localhost:5000';
+const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
 
 function makeRequest({ method = 'GET', path, headers = {}, body = null, cookie = '' }) {
   return new Promise((resolve, reject) => {
@@ -67,6 +68,7 @@ async function runStep5Integration() {
   const testUserIds = [];
 
   try {
+    await assertTestDatabase(pool);
     // 0. Ensure backend server is running
     const ping = await makeRequest({ path: '/api/auth/csrf' }).catch(() => null);
     if (!ping || ping.status !== 200) {

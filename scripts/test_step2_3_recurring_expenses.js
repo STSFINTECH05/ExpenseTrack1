@@ -48,6 +48,7 @@
 
 const assert = require('assert');
 const pool = require('../db');
+const { assertTestDatabase, createRandomArgon2Hash } = require('./testDbGuard');
 const {
   detectRecurringExpenses,
   normalizeTransactionName,
@@ -153,19 +154,21 @@ let userB = null;
 async function setupTestUsers() {
   const client = await pool.connect();
   try {
+    const hashA = await createRandomArgon2Hash();
     const resA = await client.query(
       `INSERT INTO users (full_name, name, email, password_hash)
-       VALUES ('Step 2.3 User A', 'User A', $1, 'hash123')
+       VALUES ('Step 2.3 User A', 'User A', $1, $2)
        RETURNING id`,
-      [`recurring_test_a_${Date.now()}@stsfintech.com`]
+      [`recurring_test_a_${Date.now()}@stsfintech.com`, hashA]
     );
     userA = resA.rows[0].id;
 
+    const hashB = await createRandomArgon2Hash();
     const resB = await client.query(
       `INSERT INTO users (full_name, name, email, password_hash)
-       VALUES ('Step 2.3 User B', 'User B', $1, 'hash123')
+       VALUES ('Step 2.3 User B', 'User B', $1, $2)
        RETURNING id`,
-      [`recurring_test_b_${Date.now()}@stsfintech.com`]
+      [`recurring_test_b_${Date.now()}@stsfintech.com`, hashB]
     );
     userB = resB.rows[0].id;
   } finally {
@@ -196,6 +199,7 @@ async function runTests() {
   console.log('STS FINTECH – Step 2.3.1.2: Hardened Recurring Expense Engine Test Suite');
   console.log('========================================================================\n');
 
+  await assertTestDatabase(pool);
   await setupTestUsers();
   const client = await pool.connect();
   let passedCount = 0;
@@ -821,11 +825,12 @@ async function runTests() {
     console.log('Test 30 (Hardening 8): 6 historical bill payments for one obligation resulting in ₹2,000 monthly, not ₹12,000');
     {
       const ts = Date.now();
+      const hashC = await createRandomArgon2Hash();
       const resUserC = await client.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Bill Test User', 'Bill User', $1, 'hash123')
+         VALUES ('Bill Test User', 'Bill User', $1, $2)
          RETURNING id`,
-        [`bill_dedup_${ts}@stsfintech.com`]
+        [`bill_dedup_${ts}@stsfintech.com`, hashC]
       );
       const userC = resUserC.rows[0].id;
 
@@ -857,11 +862,12 @@ async function runTests() {
     console.log('Test 31 (Hardening 9): Distinct bills with same merchant remaining separate obligations');
     {
       const ts = Date.now();
+      const hashD = await createRandomArgon2Hash();
       const resUserD = await client.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Distinct Bill User', 'Bill User', $1, 'hash123')
+         VALUES ('Distinct Bill User', 'Bill User', $1, $2)
          RETURNING id`,
-        [`distinct_bill_${ts}@stsfintech.com`]
+        [`distinct_bill_${ts}@stsfintech.com`, hashD]
       );
       const userD = resUserD.rows[0].id;
 
@@ -1129,11 +1135,12 @@ async function runTests() {
     console.log('Test 41 (Step 2.3.1.4 - 4): Two distinct meters/bills under same provider remain separate obligations');
     {
       const ts = Date.now();
+      const hashE = await createRandomArgon2Hash();
       const resUserE = await client.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Multi-Meter User', 'Meter User', $1, 'hash123')
+         VALUES ('Multi-Meter User', 'Meter User', $1, $2)
          RETURNING id`,
-        [`multi_meter_${ts}@stsfintech.com`]
+        [`multi_meter_${ts}@stsfintech.com`, hashE]
       );
       const userE = resUserE.rows[0].id;
 
@@ -1170,11 +1177,12 @@ async function runTests() {
     console.log('Test 42 (Step 2.3.1.4 - 5): Inferred subscriptions classified as OBSERVED_SUBSCRIPTION and excluded from totalCommitted');
     {
       const ts = Date.now();
+      const hashF = await createRandomArgon2Hash();
       const resUserF = await client.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Sub Test User', 'Sub User', $1, 'hash123')
+         VALUES ('Sub Test User', 'Sub User', $1, $2)
          RETURNING id`,
-        [`sub_test_${ts}@stsfintech.com`]
+        [`sub_test_${ts}@stsfintech.com`, hashF]
       );
       const userF = resUserF.rows[0].id;
 
@@ -1219,11 +1227,12 @@ async function runTests() {
     console.log('Test 43 (Step 2.3.1.4 - 6): summary.declaredMonthlyCommitments contains strictly declared fixed & bills');
     {
       const ts = Date.now();
+      const hashG = await createRandomArgon2Hash();
       const resUserG = await client.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Declared Commit User', 'Commit User', $1, 'hash123')
+         VALUES ('Declared Commit User', 'Commit User', $1, $2)
          RETURNING id`,
-        [`declared_commit_${ts}@stsfintech.com`]
+        [`declared_commit_${ts}@stsfintech.com`, hashG]
       );
       const userG = resUserG.rows[0].id;
 
@@ -1318,11 +1327,12 @@ async function runTests() {
     console.log('Test 48 (Step 2.3.1.5 - 3): Ambiguous obligation identity tracking for identical provider without identifiers');
     {
       const ts = Date.now();
+      const hashH = await createRandomArgon2Hash();
       const resUserH = await client.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Ambiguity Test User', 'Ambiguity User', $1, 'hash123')
+         VALUES ('Ambiguity Test User', 'Ambiguity User', $1, $2)
          RETURNING id`,
-        [`ambiguity_${ts}@stsfintech.com`]
+        [`ambiguity_${ts}@stsfintech.com`, hashH]
       );
       const userH = resUserH.rows[0].id;
 
@@ -1454,11 +1464,12 @@ async function runTests() {
 
       // End-to-end detectRecurringExpenses verification: 1234 variants merge, 5678 stays isolated
       const ts = Date.now();
+      const hashI = await createRandomArgon2Hash();
       const resUserI = await client.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Acct Canonical User', 'Acct User', $1, 'hash123')
+         VALUES ('Acct Canonical User', 'Acct User', $1, $2)
          RETURNING id`,
-        [`acct_canon_${ts}@stsfintech.com`]
+        [`acct_canon_${ts}@stsfintech.com`, hashI]
       );
       const userI = resUserI.rows[0].id;
 

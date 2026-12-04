@@ -16,6 +16,7 @@
 
 const assert = require('assert');
 const pool = require('../db');
+const { assertTestDatabase, createRandomArgon2Hash } = require('./testDbGuard');
 const {
   assertLocalUrl,
   getOllamaConfig,
@@ -68,6 +69,7 @@ async function main() {
   let tempUserId = null;
 
   try {
+    await assertTestDatabase(pool);
     // -----------------------------------------------------------------------
     // 1. SSRF Loopback & Dedicated Ollama Config Isolation
     // -----------------------------------------------------------------------
@@ -369,9 +371,10 @@ async function main() {
       assert.strictEqual(isSpendingVarianceQuery('क्या कोई असामान्य खर्च है?'), true);
 
       const email = `p26_test_${Date.now()}@stsfintech.com`;
+      const hash = await createRandomArgon2Hash();
       const userInsert = await pool.query(
         `INSERT INTO users (name, full_name, email, password_hash) VALUES ($1, $1, $2, $3) RETURNING id;`,
-        ['Phase 2.6 Test User', email, 'not_a_real_hash']
+        ['Phase 2.6 Test User', email, hash]
       );
       tempUserId = userInsert.rows[0].id;
 

@@ -14,6 +14,7 @@
 
 const http = require('http');
 const pool = require('../db');
+const { assertTestDatabase } = require('./testDbGuard');
 
 const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
 
@@ -145,6 +146,7 @@ async function runPhase5MasterTestSuite() {
   let tempNullFinId = null;
 
   try {
+    await assertTestDatabase(pool);
     // =========================================================================
     // SECTION 1: MULTI-USER AUTHENTICATION TESTING
     // =========================================================================

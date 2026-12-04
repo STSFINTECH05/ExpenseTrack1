@@ -6,6 +6,8 @@
  */
 
 const http = require('http');
+const pool = require('../db');
+const { assertTestDatabase } = require('./testDbGuard');
 
 const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
 
@@ -106,6 +108,8 @@ async function runPhase4Tests() {
   console.log('========================================================');
   console.log('🧪 STS FINTECH - PHASE 4 SPLIT & COLLECT TEST SUITE');
   console.log('========================================================\n');
+
+  await assertTestDatabase(pool);
 
   const ts = Date.now();
   const emailA = `split_user_a_${ts}@stsfintech.com`;
@@ -394,7 +398,6 @@ async function runPhase4Tests() {
   // CLEANUP: Clean temporary test accounts
   // -------------------------------------------------------------------------
   console.log('🧹 Cleaning up temporary test accounts...');
-  const pool = require('../db');
   await pool.query('DELETE FROM split_groups WHERE id = $1', [groupId]);
   await pool.query('DELETE FROM users WHERE id IN ($1, $2, $3)', [userAId, userBId, userCId]);
   await pool.end();

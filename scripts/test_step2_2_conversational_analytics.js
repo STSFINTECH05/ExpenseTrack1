@@ -17,6 +17,7 @@
 
 const assert = require('assert');
 const pool = require('../db');
+const { assertTestDatabase, createRandomArgon2Hash } = require('./testDbGuard');
 const {
   FINANCIAL_TOOL_DEFINITIONS,
   executeFinancialTool,
@@ -37,11 +38,12 @@ let testUserId = null;
 async function setupTestUser() {
   const client = await pool.connect();
   try {
+    const hash = await createRandomArgon2Hash();
     const userRes = await client.query(
       `INSERT INTO users (full_name, name, email, password_hash)
        VALUES ($1, $2, $3, $4)
        RETURNING id`,
-      ['Test Conversational Step2_2', 'Test User', `conv_step2_2_${Date.now()}@stsfintech.com`, 'hash123']
+      ['Test Conversational Step2_2', 'Test User', `conv_step2_2_${Date.now()}@stsfintech.com`, hash]
     );
     testUserId = userRes.rows[0].id;
 
@@ -110,6 +112,7 @@ async function runTests() {
   }
 
   try {
+    await assertTestDatabase(pool);
     await setupTestUser();
 
     // -------------------------------------------------------------------------

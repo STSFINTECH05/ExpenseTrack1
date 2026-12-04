@@ -17,6 +17,7 @@
 
 const http = require('http');
 const pool = require('../db');
+const { assertTestDatabase } = require('./testDbGuard');
 const {
   getConfig,
   assertLocalUrl,
@@ -31,7 +32,7 @@ const {
   processChatMessage,
 } = require('../services/aiChatbot.service');
 
-const BASE_URL = 'http://localhost:5000';
+const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
 
 function makeRequest({ method = 'GET', path, headers = {}, body = null, cookie = '' }) {
   return new Promise((resolve, reject) => {
@@ -152,6 +153,7 @@ async function runOllamaTestSuite() {
   let userB = null;
 
   try {
+    await assertTestDatabase(pool);
     // -------------------------------------------------------------------------
     // TEST 1: Strict Local Loopback Security Enforcement
     // -------------------------------------------------------------------------

@@ -19,6 +19,7 @@
 
 const http = require('http');
 const pool = require('../db');
+const { assertTestDatabase } = require('./testDbGuard');
 const {
   assertGroqUrl,
   getGroqConfig,
@@ -40,7 +41,7 @@ const {
   sanitizeLanguage,
 } = require('../services/aiChatbot.service');
 
-const BASE_URL = 'http://localhost:5000';
+const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
 
 function makeRequest({ method = 'GET', path, headers = {}, body = null, cookie = '' }) {
   return new Promise((resolve, reject) => {
@@ -145,6 +146,7 @@ async function runGroqSuite() {
   const testUserIds = [];
 
   try {
+    await assertTestDatabase(pool);
     // 0. Ensure server is running
     const ping = await makeRequest({ path: '/api/auth/csrf' }).catch(() => null);
     if (!ping || ping.status !== 200) {

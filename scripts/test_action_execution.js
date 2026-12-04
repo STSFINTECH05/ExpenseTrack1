@@ -26,6 +26,7 @@ const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 const pool = require('../db');
+const { assertTestDatabase, createRandomArgon2Hash } = require('./testDbGuard');
 const {
   preparePendingAction,
   confirmPendingAction,
@@ -51,6 +52,7 @@ async function runTestSuite() {
   let testUserBId = null;
 
   try {
+    await assertTestDatabase(pool);
     // -------------------------------------------------------------------------
     // Setup Test Users
     // -------------------------------------------------------------------------
@@ -60,10 +62,12 @@ async function runTestSuite() {
     if (userARes.rows.length > 0) {
       testUserAId = userARes.rows[0].id;
     } else {
+      const dummyHashA = await createRandomArgon2Hash();
       const newUser = await pool.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Step3 User A', 'Step3 User A', 'step3_user_a@stsfintech.com', 'dummy_hash')
-         RETURNING id;`
+         VALUES ('Step3 User A', 'Step3 User A', 'step3_user_a@stsfintech.com', $1)
+         RETURNING id;`,
+        [dummyHashA]
       );
       testUserAId = newUser.rows[0].id;
     }
@@ -74,10 +78,12 @@ async function runTestSuite() {
     if (userBRes.rows.length > 0) {
       testUserBId = userBRes.rows[0].id;
     } else {
+      const dummyHashB = await createRandomArgon2Hash();
       const newUserB = await pool.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Step3 User B', 'Step3 User B', 'step3_user_b@stsfintech.com', 'dummy_hash')
-         RETURNING id;`
+         VALUES ('Step3 User B', 'Step3 User B', 'step3_user_b@stsfintech.com', $1)
+         RETURNING id;`,
+        [dummyHashB]
       );
       testUserBId = newUserB.rows[0].id;
     }

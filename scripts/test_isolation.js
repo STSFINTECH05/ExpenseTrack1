@@ -3,12 +3,14 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const app = require('../server');
 const pool = require('../db');
 const http = require('http');
+const { assertTestDatabase, createRandomArgon2Hash } = require('./testDbGuard');
 
 async function cleanTestUsers() {
   const res = await pool.query(
-    "SELECT id FROM users WHERE email IN ('usera@test.com', 'userb@test.com', 'userc@test.com')"
+    "SELECT id FROM users WHERE email IN ('usera@test.com', 'userb@test.com', 'userc@test.com', 'legacy_plain@test.com', 'deactivated_user@test.com')"
   );
   for (const row of res.rows) {
+    await pool.query("DELETE FROM user_sessions WHERE (sess->>'userId') = $1::text", [String(row.id)]);
     await pool.query('DELETE FROM payments WHERE user_id = $1', [row.id]);
     await pool.query('DELETE FROM segregation WHERE user_id = $1', [row.id]);
     await pool.query('DELETE FROM finance_records WHERE user_id = $1', [row.id]);
@@ -19,6 +21,7 @@ async function cleanTestUsers() {
 }
 
 async function runTests() {
+  await assertTestDatabase(pool);
   const server = http.createServer(app);
   await new Promise((resolve) => server.listen(0, resolve));
   const port = server.address().port;
@@ -357,8 +360,95 @@ async function runTests() {
     }
     console.log('✅ PASS: Dashboard summary endpoints are strictly multi-user isolated!');
 
+    console.log('\n--- TEST 12: Non-argon2 stored password_hash rejected on login and change-password ---');
+    const legacyStoredValue = 'LegacyPlainValue123!';
+    const legacyInsert = await pool.query(
+      `INSERT INTO users (name, full_name, email, password_hash, is_active)
+       VALUES ('Legacy Plain User', 'Legacy Plain User', 'legacy_plain@test.com', $1, TRUE)
+       RETURNING id`,
+      [legacyStoredValue]
+    );
+    const legacyUserId = legacyInsert.rows[0].id;
+
+    const legacyAgent = new TestAgent('LegacyPlain');
+    const legacyLogin = await legacyAgent.req('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'legacy_plain@test.com', password: legacyStoredValue },
+    });
+    if (legacyLogin.status !== 401) {
+      throw new Error(`Expected 401 when logging in with non-argon2 stored hash, got ${legacyLogin.status}`);
+    }
+    const legacyHashCheck = await pool.query('SELECT password_hash FROM users WHERE id = $1', [legacyUserId]);
+    if (legacyHashCheck.rows[0].password_hash !== legacyStoredValue) {
+      throw new Error('Non-argon2 password_hash was unexpectedly mutated/upgraded during rejected login');
+    }
+
+    // Even if a session existed for a non-argon2 user, /change-password must reject non-argon2 verification
+    const tempArgonHash = await createRandomArgon2Hash();
+    await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [tempArgonHash, legacyUserId]);
+    // Verify change-password rejects non-argon2 when DB has non-argon2: register real user, swap DB hash to legacy string, attempt change-password
+    const chgUser = new TestAgent('ChgNonArgon');
+    await pool.query('DELETE FROM users WHERE id = $1', [legacyUserId]);
+    const chgReg = await chgUser.req('/api/auth/register', {
+      method: 'POST',
+      body: { name: 'Legacy Plain User', email: 'legacy_plain@test.com', password: 'InitialStrongPass123!' },
+    });
+    if (chgReg.status !== 201) {
+      throw new Error('Failed to register change-password test user');
+    }
+    await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [legacyStoredValue, chgReg.body.user.id]);
+    const chgRes = await chgUser.req('/api/auth/change-password', {
+      method: 'POST',
+      body: {
+        currentPassword: legacyStoredValue,
+        newPassword: 'BrandNewStrongPassword123!',
+        confirmPassword: 'BrandNewStrongPassword123!',
+      },
+    });
+    if (chgRes.status !== 401) {
+      throw new Error(`Expected 401 on change-password with non-argon2 stored value, got ${chgRes.status}`);
+    }
+    console.log('✅ PASS: Non-argon2 stored values rejected on both /login and /change-password!');
+
+    console.log('\n--- TEST 13: Deactivated accounts rejected on login and existing sessions invalidated ---');
+    const deactUser = new TestAgent('DeactivatedUser');
+    const deactPassword = 'ValidStrongPassword123!';
+    const deactReg = await deactUser.req('/api/auth/register', {
+      method: 'POST',
+      body: { name: 'Deactivated User', email: 'deactivated_user@test.com', password: deactPassword },
+    });
+    if (deactReg.status !== 201) {
+      throw new Error('Failed to register deactivated test user');
+    }
+    const deactId = deactReg.body.user.id;
+    const preDeactMe = await deactUser.req('/api/auth/me');
+    if (preDeactMe.status !== 200) {
+      throw new Error(`Expected 200 before deactivation, got ${preDeactMe.status}`);
+    }
+
+    // Deactivate account while session cookie is still active
+    await pool.query('UPDATE users SET is_active = FALSE WHERE id = $1', [deactId]);
+
+    const postDeactMe = await deactUser.req('/api/auth/me');
+    if (postDeactMe.status !== 401) {
+      throw new Error(`Expected 401 on /api/auth/me for deactivated user session, got ${postDeactMe.status}`);
+    }
+    const postDeactSeg = await deactUser.req('/api/segregation');
+    if (postDeactSeg.status !== 401) {
+      throw new Error(`Expected 401 on /api/segregation for deactivated user session, got ${postDeactSeg.status}`);
+    }
+    const deactLoginAgent = new TestAgent('DeactivatedLogin');
+    const deactLogin = await deactLoginAgent.req('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'deactivated_user@test.com', password: deactPassword },
+    });
+    if (deactLogin.status !== 401) {
+      throw new Error(`Expected 401 on /api/auth/login for deactivated account, got ${deactLogin.status}`);
+    }
+    console.log('✅ PASS: Deactivated accounts strictly rejected on login and active sessions invalidated with 401!');
+
     console.log('\n========================================================');
-    console.log('🎉 ALL 11 PHASES OF MULTI-USER ISOLATION TESTS PASSED 100%!');
+    console.log('🎉 ALL 13 PHASES OF MULTI-USER ISOLATION & AUTH TESTS PASSED 100%!');
     console.log('========================================================\n');
   } finally {
     console.log('Cleaning up test accounts...');
