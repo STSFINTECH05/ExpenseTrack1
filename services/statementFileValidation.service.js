@@ -874,6 +874,110 @@ function validateCsvBuffer(buffer) {
   };
 }
 
+function validateXlsTextOrHtmlFallbackBuffer(buffer) {
+  if (buffer.includes(0x00)) {
+    return null;
+  }
+  const head = buffer.subarray(0, 8);
+  if (
+    head.subarray(0, 5).toString('latin1') === '%PDF-' ||
+    head.subarray(0, 2).toString('ascii') === 'MZ' ||
+    head.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46])) ||
+    head.subarray(0, 2).toString('ascii') === 'PK'
+  ) {
+    return null;
+  }
+
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch {
+    text = buffer.toString('latin1');
+  }
+
+  if (text.startsWith('\uFEFF')) text = text.slice(1);
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new StatementValidationError('EMPTY_FILE', 'XLS file is empty.');
+  }
+
+  let printable = 0;
+  const sampleLen = Math.min(text.length, 65536);
+  for (let i = 0; i < sampleLen; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 9 || code === 10 || code === 13 || (code >= 32 && code !== 127)) {
+      printable++;
+    }
+  }
+  if (sampleLen === 0 || printable / sampleLen < 0.85) {
+    return null;
+  }
+
+  const headLower = trimmed.slice(0, 8192).toLowerCase();
+  const looksLikeHtml =
+    headLower.includes('<table') ||
+    headLower.includes('<html') ||
+    headLower.includes('<!doctype html') ||
+    headLower.includes('<tr');
+
+  if (looksLikeHtml) {
+    if (/<!ENTITY\b|<script\b|javascript:/i.test(text)) {
+      throw new StatementValidationError(
+        'UNSAFE_HTML_XLS',
+        'HTML .xls export contains forbidden active scripts or XML entity declarations.'
+      );
+    }
+    const lower = text.toLowerCase();
+    if (!lower.includes('<table') || !lower.includes('<tr')) {
+      return null;
+    }
+    return {
+      format: 'xls',
+      mimeType: FORMAT_CANONICAL_MIME.xls,
+      pageCount: 1,
+      isPasswordProtected: false,
+      needsPassword: false,
+      unlocked: true,
+    };
+  }
+
+  // Tab-separated .xls bank export
+  const lines = trimmed.split(/\r\n|\n|\r/);
+  if (lines.length > MAX_CSV_LINES) {
+    throw new StatementValidationError(
+      'SPREADSHEET_TOO_COMPLEX',
+      `TSV .xls exceeds maximum line limit (${MAX_CSV_LINES}).`
+    );
+  }
+  const tabLines = lines.filter((ln) => ln.includes('\t'));
+  if (tabLines.length >= 2) {
+    for (let i = 0; i < Math.min(lines.length, 2000); i++) {
+      if (lines[i].length > MAX_CSV_LINE_CHARS) {
+        throw new StatementValidationError(
+          'SPREADSHEET_TOO_COMPLEX',
+          'TSV .xls contains an excessively long line.'
+        );
+      }
+      if (lines[i].split('\t').length > MAX_CSV_COLUMNS) {
+        throw new StatementValidationError(
+          'SPREADSHEET_TOO_COMPLEX',
+          'TSV .xls exceeds maximum column count.'
+        );
+      }
+    }
+    return {
+      format: 'xls',
+      mimeType: FORMAT_CANONICAL_MIME.xls,
+      pageCount: 1,
+      isPasswordProtected: false,
+      needsPassword: false,
+      unlocked: true,
+    };
+  }
+
+  return null;
+}
+
 function inspectAndValidateUploadedFile({ buffer, originalFilename, password = null }) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     throw new StatementValidationError('EMPTY_FILE', 'Uploaded file is empty.');
@@ -903,6 +1007,7 @@ function inspectAndValidateUploadedFile({ buffer, originalFilename, password = n
     validateHeicBuffer(buffer) ||
     validateXlsOle2Buffer(buffer) ||
     parseZipAndValidateXlsx(buffer) ||
+    (expectedFormat === 'xls' ? validateXlsTextOrHtmlFallbackBuffer(buffer) : null) ||
     (expectedFormat === 'csv' || !ext ? validateCsvBuffer(buffer) : null);
 
   if (!detected) {

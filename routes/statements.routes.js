@@ -20,12 +20,18 @@ const {
   retryImportJobForUser,
   deleteStatementForUser,
 } = require('../services/statementUpload.service');
+const {
+  StatementExtractionServiceError,
+  extractStatementForUser,
+  getStatementPreviewForUser,
+} = require('../services/statementExtraction.service');
 
 function handleRouteError(res, err) {
   if (
     err instanceof StatementUploadServiceError ||
     err instanceof StatementValidationError ||
-    err instanceof StatementStorageError
+    err instanceof StatementStorageError ||
+    err instanceof StatementExtractionServiceError
   ) {
     return res.status(err.status || 400).json({
       success: false,
@@ -145,8 +151,8 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
 
       return res.status(202).json({
         success: true,
-        extractionAvailable: false,
-        message: 'Statements encrypted and uploaded. Transaction extraction is not available yet.',
+        extractionAvailable: true,
+        message: 'Statements encrypted and uploaded. Ready for deterministic extraction (CSV, XLS, XLSX, digital PDF).',
         retentionHours: result.retentionHours,
         job: result.job,
         statements: result.statements,
@@ -162,7 +168,7 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
       const statements = await listUserStatements(req.user.id);
       return res.status(200).json({
         success: true,
-        extractionAvailable: false,
+        extractionAvailable: true,
         count: statements.length,
         data: statements,
       });
@@ -177,7 +183,7 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
       const job = await getImportJobForUser(req.user.id, req.params.jobId);
       return res.status(200).json({
         success: true,
-        extractionAvailable: false,
+        extractionAvailable: true,
         data: job,
       });
     } catch (err) {
@@ -191,8 +197,8 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
       const job = await retryImportJobForUser(req.user.id, req.params.jobId, req.body || {});
       return res.status(200).json({
         success: true,
-        extractionAvailable: false,
-        message: 'Import job re-verified. Transaction extraction is not available yet.',
+        extractionAvailable: true,
+        message: 'Import job re-verified. Ready for extraction.',
         data: job,
       });
     } catch (err) {
@@ -207,9 +213,39 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
       const result = await unlockStatementWithPassword(req.user.id, req.params.id, password);
       return res.status(200).json({
         success: true,
-        extractionAvailable: false,
-        message: 'PDF unlocked and stored securely. Transaction extraction is not available yet.',
+        extractionAvailable: true,
+        message: 'PDF unlocked and stored securely. Ready for extraction.',
         data: result,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // POST /api/statements/:id/extract (Phase 3A - Local deterministic extraction only, read-only preview)
+  router.post('/:id/extract', uploadLimiter, async (req, res) => {
+    try {
+      const password = req.body ? req.body.password : undefined;
+      const result = await extractStatementForUser(req.user.id, req.params.id, { password });
+      return res.status(200).json({
+        success: true,
+        extractionAvailable: true,
+        ledgerPosted: false,
+        classificationAvailable: false,
+        ...result,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // GET /api/statements/:id/preview (Phase 3A - Read-only extracted rows & verification checks)
+  router.get('/:id/preview', async (req, res) => {
+    try {
+      const preview = await getStatementPreviewForUser(req.user.id, req.params.id);
+      return res.status(200).json({
+        success: true,
+        data: preview,
       });
     } catch (err) {
       return handleRouteError(res, err);
@@ -222,7 +258,7 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
       const statement = await getUserStatementById(req.user.id, req.params.id);
       return res.status(200).json({
         success: true,
-        extractionAvailable: false,
+        extractionAvailable: true,
         data: statement,
       });
     } catch (err) {

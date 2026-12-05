@@ -498,8 +498,8 @@ async function runTests() {
 
     const upRes = await clientA.req('/api/statements/upload', { method: 'POST', body: uploadFd });
     assert.strictEqual(upRes.status, 202);
-    assert.strictEqual(upRes.body.extractionAvailable, false);
-    assert.match(upRes.body.message, /extraction is not available yet/i);
+    assert.strictEqual(upRes.body.extractionAvailable, true);
+    assert.match(upRes.body.message, /ready for deterministic extraction/i);
     assert.strictEqual(upRes.body.job.status, 'uploaded');
     assert.strictEqual(upRes.body.job.totalStatements, 6); // 2 photos grouped into 1 + 5 others
     assert.strictEqual(upRes.body.job.totalPages, 8); // 2-page PDF + 6 single pages

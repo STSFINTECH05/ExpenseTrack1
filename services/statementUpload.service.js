@@ -18,6 +18,11 @@ const {
   inspectAndValidateUploadedFile,
   verifyPdfPassword,
 } = require('./statementFileValidation.service');
+const {
+  setInMemoryPdfPassword,
+  clearInMemoryPdfPassword,
+} = require('./statementPasswordCache.service');
+const { recalculateImportJobForExtraction } = require('./statementExtraction.service');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ALLOWED_ACCOUNT_TYPES = ['savings', 'current', 'credit_card', 'wallet', 'other'];
@@ -52,19 +57,66 @@ function formatPublicBankAccount(row) {
   };
 }
 
+function formatPgDateOnly(val) {
+  if (!val) return null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim().slice(0, 10);
+    return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : null;
+  }
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    const y = val.getFullYear();
+    const m = String(val.getMonth() + 1).padStart(2, '0');
+    const d = String(val.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  return null;
+}
+
 function formatPublicStatement(row, pages = []) {
   return {
     id: row.id,
     importJobId: row.import_job_id,
     bankAccountId: row.bank_account_id,
+    layoutId: row.layout_id || null,
     originalFilename: row.original_filename,
     fileFormat: row.file_format,
     mimeType: row.mime_type,
     fileSizeBytes: Number(row.file_size_bytes),
     pageCount: Number(row.page_count),
     isPasswordProtected: Boolean(row.is_password_protected),
+    extractionMethod: row.extraction_method || null,
+    detectedOrder: row.detected_order || null,
     bankName: row.bank_name,
     accountLast4: row.account_last4,
+    periodStart: formatPgDateOnly(row.period_start),
+    periodEnd: formatPgDateOnly(row.period_end),
+    statementMonths: Array.isArray(row.statement_months) ? row.statement_months : [],
+    openingBalance:
+      row.opening_balance !== null && row.opening_balance !== undefined
+        ? String(row.opening_balance)
+        : null,
+    closingBalance:
+      row.closing_balance !== null && row.closing_balance !== undefined
+        ? String(row.closing_balance)
+        : null,
+    totalCredits:
+      row.total_credits !== null && row.total_credits !== undefined
+        ? String(row.total_credits)
+        : '0.00',
+    totalDebits:
+      row.total_debits !== null && row.total_debits !== undefined
+        ? String(row.total_debits)
+        : '0.00',
+    reconciliationStatus: row.reconciliation_status || 'unverified',
+    reconciliationDelta:
+      row.reconciliation_delta !== null && row.reconciliation_delta !== undefined
+        ? String(row.reconciliation_delta)
+        : null,
+    reconciliationDetails: row.reconciliation_details || null,
+    rowCountExtracted: Number(row.row_count_extracted || 0),
+    rowCountFailed: Number(row.row_count_failed || 0),
+    rowCountConfirmed: Number(row.row_count_confirmed || 0),
+    extractedAt: row.extracted_at || null,
     status: row.status,
     errorCode: row.error_code || null,
     errorMessage: row.error_message || null,
@@ -468,6 +520,7 @@ async function processStatementUpload({ userId, files, body = {} }) {
     return {
       ...meta,
       buffer: file.buffer,
+      _ephemeralPassword: pwd || null,
     };
   });
 
@@ -672,6 +725,10 @@ async function processStatementUpload({ userId, files, body = {} }) {
         awaitingPasswordCount++;
       } else {
         processedCount++;
+        const unlockedPwd = unit.pages.find((p) => p._ephemeralPassword)?._ephemeralPassword;
+        if (unit.anyProtected && unlockedPwd) {
+          setInMemoryPdfPassword(userId, stmtRow.id, unlockedPwd);
+        }
       }
 
       createdStatements.push(formatPublicStatement(stmtRow, insertedPageRows));
@@ -701,7 +758,7 @@ async function processStatementUpload({ userId, files, body = {} }) {
     await client.query('COMMIT');
 
     return {
-      extractionAvailable: false,
+      extractionAvailable: true,
       retentionHours,
       job: formatPublicJob(jobRow, createdStatements),
       statements: createdStatements,
@@ -846,50 +903,7 @@ async function getImportJobForUser(userId, jobId) {
 }
 
 async function recalculateParentJobStatus(clientOrPool, userId, jobId) {
-  const stmtsRes = await clientOrPool.query(
-    `SELECT status, error_code, error_message
-     FROM statement_files
-     WHERE import_job_id = $1 AND user_id = $2;`,
-    [jobId, userId]
-  );
-  const rows = stmtsRes.rows;
-  const total = rows.length;
-  const uploadedCount = rows.filter((r) => r.status === 'uploaded').length;
-  const needsPwdCount = rows.filter((r) => r.status === 'needs_password').length;
-  const failedCount = rows.filter((r) => r.status === 'failed').length;
-
-  let nextStatus = 'uploaded';
-  let lastErrorCode = null;
-  let lastErrorMessage = null;
-
-  if (needsPwdCount > 0) {
-    nextStatus = 'awaiting_password';
-    lastErrorCode = 'PASSWORD_REQUIRED';
-    lastErrorMessage = `${needsPwdCount} PDF statement(s) require a password to unlock.`;
-  } else if (failedCount > 0 && uploadedCount === 0) {
-    nextStatus = 'failed';
-    const firstFailed = rows.find((r) => r.status === 'failed');
-    lastErrorCode = firstFailed?.error_code || 'RETRY_FAILED';
-    lastErrorMessage = firstFailed?.error_message || 'One or more statement files failed verification.';
-  } else if (failedCount > 0) {
-    nextStatus = 'failed';
-    lastErrorCode = 'PARTIAL_FAILURE';
-    lastErrorMessage = `${failedCount} of ${total} statements failed verification.`;
-  }
-
-  const jobUpdate = await clientOrPool.query(
-    `UPDATE import_jobs
-     SET status = $3::varchar,
-         processed_statements = $4,
-         failed_statements = $5,
-         last_error_code = $6,
-         last_error_message = $7,
-         completed_at = CASE WHEN $3::varchar IN ('uploaded', 'failed') THEN NOW() ELSE NULL END
-     WHERE id = $1 AND user_id = $2
-     RETURNING *;`,
-    [jobId, userId, nextStatus, uploadedCount, failedCount, lastErrorCode, lastErrorMessage]
-  );
-  return jobUpdate.rows[0];
+  return recalculateImportJobForExtraction(clientOrPool, userId, jobId);
 }
 
 async function unlockStatementWithPassword(userId, statementId, password) {
@@ -967,10 +981,13 @@ async function unlockStatementWithPassword(userId, statementId, password) {
     [validId, userId]
   );
 
+  // Cache unlocked password strictly in process memory for immediate extraction
+  setInMemoryPdfPassword(userId, validId, password);
+
   const updatedJob = await recalculateParentJobStatus(pool, userId, stmt.import_job_id);
   const updatedStmt = await getUserStatementById(userId, validId);
   return {
-    extractionAvailable: false,
+    extractionAvailable: true,
     statement: updatedStmt,
     job: formatPublicJob(updatedJob, [updatedStmt]),
   };
@@ -1047,6 +1064,7 @@ async function retryImportJobForUser(userId, jobId, body = {}) {
           : [{ rel: stmt.storage_rel_path, iv: stmt.encryption_iv, tag: stmt.encryption_tag }];
 
       let unlockedPdf = false;
+      let unlockedPdfPwd = null;
       let stillNeedsPwd = false;
       let wrongPwd = false;
 
@@ -1065,6 +1083,7 @@ async function retryImportJobForUser(userId, jobId, body = {}) {
             if (pwd) wrongPwd = true;
           } else {
             unlockedPdf = true;
+            if (pwd) unlockedPdfPwd = pwd;
           }
         }
       }
@@ -1087,6 +1106,9 @@ async function retryImportJobForUser(userId, jobId, body = {}) {
           ]
         );
       } else if (unlockedPdf || stmt.status === 'failed' || stmt.status === 'uploaded') {
+        if (unlockedPdf && unlockedPdfPwd) {
+          setInMemoryPdfPassword(userId, stmt.id, unlockedPdfPwd);
+        }
         await pool.query(
           `UPDATE statement_files
            SET status = 'uploaded',
@@ -1157,6 +1179,7 @@ async function deleteStatementForUser(userId, statementId) {
 
     await client.query('COMMIT');
 
+    clearInMemoryPdfPassword(userId, validId);
     for (const rel of pathsToDelete) {
       deleteStoredFile(rel);
     }
