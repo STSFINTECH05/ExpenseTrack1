@@ -19,6 +19,7 @@ const {
   getInMemoryPdfPassword,
   clearInMemoryPdfPassword,
 } = require('./statementPasswordCache.service');
+const { getClassificationPreviewContext } = require('./statementClassification.service');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const IMAGE_ONLY_FORMATS = new Set(['jpg', 'png', 'heic', 'photo_group']);
@@ -144,6 +145,8 @@ function formatPreviewStatement(row) {
     rowCountFailed: Number(row.row_count_failed || 0),
     rowCountConfirmed: Number(row.row_count_confirmed || 0),
     extractedAt: row.extracted_at || null,
+    classifiedAt: row.classified_at || null,
+    classificationSummary: row.classification_summary || null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -170,6 +173,8 @@ function formatExtractedRowForPreview(row) {
     rawDescription: row.raw_description,
     cleanMerchant: row.clean_merchant,
     bankReference: row.bank_reference || null,
+    detectedChannel: row.detected_channel || null,
+    normalizedCounterparty: row.normalized_counterparty || null,
     precisionFlagged: Boolean(row.precision_flagged),
     accuracyStatus: row.accuracy_status || 'passed',
     accuracyErrors: Array.isArray(row.accuracy_errors) ? row.accuracy_errors : [],
@@ -180,10 +185,20 @@ function formatExtractedRowForPreview(row) {
     duplicateStatus: row.duplicate_status || 'unique',
     duplicateOfSegregationId: row.duplicate_of_segregation_id || null,
     isIncluded: Boolean(row.is_included),
+    isUserEdited: Boolean(row.is_user_edited),
     suggestedType: row.suggested_type || null,
     suggestedFlowType: row.suggested_flow_type || null,
     suggestedFlowNature: row.suggested_flow_nature || null,
     suggestedCategory: row.suggested_category || null,
+    classificationSource: row.classification_source || null,
+    classificationConfidence:
+      row.classification_confidence !== null && row.classification_confidence !== undefined
+        ? String(row.classification_confidence)
+        : null,
+    classificationReason: row.classification_reason || null,
+    needsReview: Boolean(row.needs_review),
+    recurringSeriesId: row.recurring_series_id || null,
+    refundOfExtractedRowId: row.refund_of_extracted_row_id || null,
   };
 }
 
@@ -746,6 +761,8 @@ async function extractStatementForUser(userId, statementId, { password = null } 
            row_count_extracted = $21,
            row_count_failed = $22,
            extracted_at = NOW(),
+           classified_at = NULL,
+           classification_summary = NULL,
            updated_at = NOW()
        WHERE id = $1 AND user_id = $2;`,
       [
@@ -871,6 +888,13 @@ async function getStatementPreviewForUser(userId, statementId) {
       totalDebits: paiseToDecimalString(b.debitsPaise),
     }));
 
+  const classificationContext = await getClassificationPreviewContext(
+    pool,
+    userId,
+    stmtRes.rows[0],
+    formattedRows
+  );
+
   return {
     statement: stmt,
     monthSummaries,
@@ -880,7 +904,7 @@ async function getStatementPreviewForUser(userId, statementId) {
       potentialManualDuplicates,
     },
     ledgerPosted: false,
-    classificationAvailable: false,
+    ...classificationContext,
   };
 }
 

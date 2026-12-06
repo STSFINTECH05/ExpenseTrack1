@@ -117,6 +117,8 @@ function formatPublicStatement(row, pages = []) {
     rowCountFailed: Number(row.row_count_failed || 0),
     rowCountConfirmed: Number(row.row_count_confirmed || 0),
     extractedAt: row.extracted_at || null,
+    classifiedAt: row.classified_at || null,
+    classificationSummary: row.classification_summary || null,
     status: row.status,
     errorCode: row.error_code || null,
     errorMessage: row.error_message || null,

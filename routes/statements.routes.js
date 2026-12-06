@@ -25,13 +25,20 @@ const {
   extractStatementForUser,
   getStatementPreviewForUser,
 } = require('../services/statementExtraction.service');
+const {
+  StatementClassificationError,
+  classifyStatementForUser,
+  updateExtractedRowClassificationForUser,
+  respondToRecurringSeriesForUser,
+} = require('../services/statementClassification.service');
 
 function handleRouteError(res, err) {
   if (
     err instanceof StatementUploadServiceError ||
     err instanceof StatementValidationError ||
     err instanceof StatementStorageError ||
-    err instanceof StatementExtractionServiceError
+    err instanceof StatementExtractionServiceError ||
+    err instanceof StatementClassificationError
   ) {
     return res.status(err.status || 400).json({
       success: false,
@@ -239,13 +246,81 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
     }
   });
 
-  // GET /api/statements/:id/preview (Phase 3A - Read-only extracted rows & verification checks)
+  // GET /api/statements/:id/preview (Phase 3A/4A - Read-only extracted & classified preview)
   router.get('/:id/preview', async (req, res) => {
     try {
       const preview = await getStatementPreviewForUser(req.user.id, req.params.id);
       return res.status(200).json({
         success: true,
         data: preview,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // POST /api/statements/:id/classify (Phase 4A - Deterministic local classification, NO segregation write)
+  router.post('/:id/classify', uploadLimiter, async (req, res) => {
+    try {
+      const preview = await classifyStatementForUser(req.user.id, req.params.id);
+      return res.status(200).json({
+        success: true,
+        ledgerPosted: false,
+        classificationAvailable: true,
+        message: 'Statement classified deterministically (review only; ledger not modified).',
+        preview,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // PATCH /api/statements/:id/rows/:rowId (Phase 4A - Inline edit + confirmed Apply-to-similar rule)
+  router.patch('/:id/rows/:rowId', uploadLimiter, async (req, res) => {
+    try {
+      const result = await updateExtractedRowClassificationForUser(
+        req.user.id,
+        req.params.id,
+        req.params.rowId,
+        req.body || {}
+      );
+      return res.status(200).json({
+        success: true,
+        ledgerPosted: false,
+        message: result.savedRule
+          ? `Row updated and rule applied to ${result.updatedSimilarCount} similar row(s).`
+          : 'Row classification updated for review.',
+        ...result,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // POST /api/statements/recurring-series/:seriesId/confirm
+  router.post('/recurring-series/:seriesId/confirm', uploadLimiter, async (req, res) => {
+    try {
+      const result = await respondToRecurringSeriesForUser(req.user.id, req.params.seriesId, 'confirm');
+      return res.status(200).json({
+        success: true,
+        ledgerPosted: false,
+        message: 'Recurring series confirmed.',
+        ...result,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // POST /api/statements/recurring-series/:seriesId/reject
+  router.post('/recurring-series/:seriesId/reject', uploadLimiter, async (req, res) => {
+    try {
+      const result = await respondToRecurringSeriesForUser(req.user.id, req.params.seriesId, 'reject');
+      return res.status(200).json({
+        success: true,
+        ledgerPosted: false,
+        message: 'Recurring series rejected.',
+        ...result,
       });
     } catch (err) {
       return handleRouteError(res, err);
