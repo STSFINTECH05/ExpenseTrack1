@@ -174,17 +174,17 @@ function buildHeldOutDataset() {
     { date: '02/05/2025', desc: 'NEFT CR-UTIB0000045-BRIGHTWAVE LABS INDIA PRIVATE LIMITED-MAY25 SAL-TXN55443322', ref: 'UTR50501', amt: 85000, dir: 'Cr', bucket: 'mixed_case_long_neft', expectedType: 'fixed_income', expectedChannel: 'NEFT', expectedCategory: 'Payroll & Salaries' },
 
     // --- 4 months of messy MMT/IMPS rent (bank-specific abbreviation + mixed case) ---
-    { date: '05/01/2025', desc: 'MMT/IMPS/509123456701/Landlord Suresh/House Rent Jan', ref: '509123456701', amt: 22000, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'fixed_expense', expectedChannel: 'IMPS', expectedCategory: 'Office Rent' },
-    { date: '05/02/2025', desc: 'mmt/imps/509123456702/LANDLORD SURESH/RENT FEB25', ref: '509123456702', amt: 22000, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'fixed_expense', expectedChannel: 'IMPS', expectedCategory: 'Office Rent' },
-    { date: '05/03/2025', desc: 'MMT/IMPS/509123456703/SURESH LANDLORD/MAR RENT', ref: '509123456703', amt: 22000, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'fixed_expense', expectedChannel: 'IMPS', expectedCategory: 'Office Rent' },
-    { date: '05/04/2025', desc: 'MMT/IMPS/509123456704/LANDLORD SURESH/FLAT RENT APR', ref: '509123456704', amt: 22000, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'fixed_expense', expectedChannel: 'IMPS', expectedCategory: 'Office Rent' },
+    { date: '05/01/2025', desc: 'MMT/IMPS/509123456701/Landlord Suresh/House Rent Jan', ref: '509123456701', amt: 22000, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'fixed_expense', expectedChannel: 'IMPS', expectedCategory: 'House Rent' },
+    { date: '05/02/2025', desc: 'mmt/imps/509123456702/LANDLORD SURESH/RENT FEB25', ref: '509123456702', amt: 22000, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'fixed_expense', expectedChannel: 'IMPS', expectedCategory: 'House Rent' },
+    { date: '05/03/2025', desc: 'MMT/IMPS/509123456703/SURESH LANDLORD/MAR RENT', ref: '509123456703', amt: 22000, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'fixed_expense', expectedChannel: 'IMPS', expectedCategory: 'House Rent' },
+    { date: '05/04/2025', desc: 'MMT/IMPS/509123456704/LANDLORD SURESH/FLAT RENT APR', ref: '509123456704', amt: 22000, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'fixed_expense', expectedChannel: 'IMPS', expectedCategory: 'House Rent' },
 
     // --- 5 months of mixed-case NACH Home Loan EMI ---
-    { date: '07/01/2025', desc: 'nach dr - hdfc ltd - home loan emi ref#99101', ref: 'EMI701', amt: 28500, dir: 'Dr', bucket: 'mixed_case', expectedType: 'fixed_expense', expectedChannel: 'NACH/ECS' },
-    { date: '07/02/2025', desc: 'NACH DR - HDFC LTD - HOME LOAN EMI REF#99102', ref: 'EMI702', amt: 28500, dir: 'Dr', bucket: 'mixed_case', expectedType: 'fixed_expense', expectedChannel: 'NACH/ECS' },
-    { date: '07/03/2025', desc: 'ACH D- HDFC BANK HOME LOAN EMI-882716', ref: 'EMI703', amt: 28500, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'fixed_expense', expectedChannel: 'NACH/ECS' },
-    { date: '07/04/2025', desc: 'NACH/HDFC LTD HOME LOAN EMI/99104', ref: 'EMI704', amt: 28500, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'fixed_expense', expectedChannel: 'NACH/ECS' },
-    { date: '07/05/2025', desc: 'nach dr hdfc ltd home loan emi 99105', ref: 'EMI705', amt: 28500, dir: 'Dr', bucket: 'mixed_case', expectedType: 'fixed_expense', expectedChannel: 'NACH/ECS' },
+    { date: '07/01/2025', desc: 'nach dr - hdfc ltd - home loan emi ref#99101', ref: 'EMI701', amt: 28500, dir: 'Dr', bucket: 'mixed_case', expectedType: 'fixed_expense', expectedChannel: 'NACH' },
+    { date: '07/02/2025', desc: 'NACH DR - HDFC LTD - HOME LOAN EMI REF#99102', ref: 'EMI702', amt: 28500, dir: 'Dr', bucket: 'mixed_case', expectedType: 'fixed_expense', expectedChannel: 'NACH' },
+    { date: '07/03/2025', desc: 'ACH D- HDFC BANK HOME LOAN EMI-882716', ref: 'EMI703', amt: 28500, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'fixed_expense', expectedChannel: 'NACH' },
+    { date: '07/04/2025', desc: 'NACH/HDFC LTD HOME LOAN EMI/99104', ref: 'EMI704', amt: 28500, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'fixed_expense', expectedChannel: 'NACH' },
+    { date: '07/05/2025', desc: 'nach dr hdfc ltd home loan emi 99105', ref: 'EMI705', amt: 28500, dir: 'Dr', bucket: 'mixed_case', expectedType: 'fixed_expense', expectedChannel: 'NACH' },
 
     // --- 4 months of BIL/ONL electricity bill (variable amount, bank abbreviation) ---
     { date: '11/01/2025', desc: 'BIL/ONL/000998877601/TATA POWER CO/ELEC', ref: 'BIL101', amt: 1850, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'bill', expectedCategory: 'Utilities & Bills' },
@@ -193,10 +193,10 @@ function buildHeldOutDataset() {
     { date: '11/04/2025', desc: 'BIL/ONL/000998877604/TATA POWER CO/ELEC', ref: 'BIL104', amt: 1990, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'bill', expectedCategory: 'Utilities & Bills' },
 
     // --- 4 months of ACH D- SIP Mutual Fund (bank abbreviation) ---
-    { date: '09/01/2025', desc: 'ACH D- NIPPON INDIA MF- SIP 77101', ref: 'ACH901', amt: 7500, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'investment', expectedChannel: 'NACH/ECS', expectedCategory: 'Investment & Yield' },
-    { date: '09/02/2025', desc: 'ACH D- NIPPON INDIA MF- SIP 77102', ref: 'ACH902', amt: 7500, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'investment', expectedChannel: 'NACH/ECS', expectedCategory: 'Investment & Yield' },
-    { date: '09/03/2025', desc: 'ACH D- NIPPON INDIA MF- SIP 77103', ref: 'ACH903', amt: 7500, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'investment', expectedChannel: 'NACH/ECS', expectedCategory: 'Investment & Yield' },
-    { date: '09/04/2025', desc: 'ACH D- NIPPON INDIA MF- SIP 77104', ref: 'ACH904', amt: 7500, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'investment', expectedChannel: 'NACH/ECS', expectedCategory: 'Investment & Yield' },
+    { date: '09/01/2025', desc: 'ACH D- NIPPON INDIA MF- SIP 77101', ref: 'ACH901', amt: 7500, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'investment', expectedChannel: 'NACH', expectedCategory: 'Investment & Yield' },
+    { date: '09/02/2025', desc: 'ACH D- NIPPON INDIA MF- SIP 77102', ref: 'ACH902', amt: 7500, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'investment', expectedChannel: 'NACH', expectedCategory: 'Investment & Yield' },
+    { date: '09/03/2025', desc: 'ACH D- NIPPON INDIA MF- SIP 77103', ref: 'ACH903', amt: 7500, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'investment', expectedChannel: 'NACH', expectedCategory: 'Investment & Yield' },
+    { date: '09/04/2025', desc: 'ACH D- NIPPON INDIA MF- SIP 77104', ref: 'ACH904', amt: 7500, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'investment', expectedChannel: 'NACH', expectedCategory: 'Investment & Yield' },
 
     // --- 4 months of truncated UPIAR Netflix subscription ---
     { date: '14/01/2025', desc: 'UPIAR/503948571201/DR/NETFLIX.C', ref: '503948571201', amt: 649, dir: 'Dr', bucket: 'truncated_upi', expectedType: 'fixed_expense', expectedChannel: 'UPI', expectedCategory: 'Software Subscription' },
@@ -218,15 +218,15 @@ function buildHeldOutDataset() {
     { date: '24/02/2025', desc: 'ATW-412345XXXXXX9012-MG ROAD ATM BLR', ref: 'ATW9012', amt: 4000, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'additional_expense', expectedChannel: 'ATM', expectedCategory: 'Cash Withdrawal' },
     { date: '04/03/2025', desc: 'NFS/CASH WDL/HDFC ATM/501928', ref: 'NFS501928', amt: 3000, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'additional_expense', expectedChannel: 'ATM', expectedCategory: 'Cash Withdrawal' },
     { date: '10/03/2025', desc: 'POS 4321XXXXXXXX5678 APOLLO PHARMACY BLR', ref: 'POS5678', amt: 680, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'additional_expense', expectedChannel: 'POS' },
-    { date: '12/03/2025', desc: 'BIL/INB/CRED PAY/HDFC CARD 9981', ref: 'CRED9981', amt: 14200, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'cc_bill_payment' },
+    { date: '12/03/2025', desc: 'BIL/INB/CRED PAY/HDFC CARD 9981', ref: 'CRED9981', amt: 14200, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'additional_expense', expectedCategory: 'Credit Card Bill' },
     { date: '18/03/2025', desc: 'EBA/BSE/ZERODHA BROKING/EQ PURCHASE', ref: 'EBA7721', amt: 12000, dir: 'Dr', bucket: 'bank_abbrev', expectedType: 'investment', expectedCategory: 'Investment & Yield' },
-    { date: '31/03/2025', desc: 'INT.PD: 01-01-2025 TO 31-03-2025', ref: 'INTQ1', amt: 842.50, dir: 'Cr', bucket: 'bank_abbrev', expectedType: 'additional_income', expectedChannel: 'Interest' },
+    { date: '31/03/2025', desc: 'INT.PD: 01-01-2025 TO 31-03-2025', ref: 'INTQ1', amt: 842.50, dir: 'Cr', bucket: 'bank_abbrev', expectedType: 'additional_income', expectedChannel: 'INTEREST' },
 
     // --- Similar-looking payees (Amazon Pay vs AWS, Google Pay friend vs Google Workspace, HDFC CC vs HDFC Loan, unknown) ---
     { date: '15/03/2025', desc: 'NEFT DR/512000111/OUTWARD TRF', ref: '512000111', amt: 18000, dir: 'Dr', bucket: 'self_transfer_pair', expectedType: 'self_transfer', expectedChannel: 'NEFT' },
     { date: '22/03/2025', desc: 'AWS EMEA SARL CLOUD SERVICES', ref: 'AWS991', amt: 1950, dir: 'Dr', bucket: 'similar_payee', expectedType: 'additional_expense', expectedCategory: 'Infrastructure & Cloud' },
     { date: '26/03/2025', desc: 'UPI/DR/513111222333/GOOGLE INDIA DIGITAL/gpay@okaxis/Dinner to Rohan', ref: '513111222333', amt: 920, dir: 'Dr', bucket: 'similar_payee', expectedType: 'additional_expense', expectedChannel: 'UPI' },
-    { date: '19/04/2025', desc: 'HDFC BANK CREDIT CARD AUTO DEBIT 4412', ref: 'CCAUTO4412', amt: 9800, dir: 'Dr', bucket: 'similar_payee', expectedType: 'cc_bill_payment' },
+    { date: '19/04/2025', desc: 'HDFC BANK CREDIT CARD AUTO DEBIT 4412', ref: 'CCAUTO4412', amt: 9800, dir: 'Dr', bucket: 'similar_payee', expectedType: 'additional_expense', expectedCategory: 'Credit Card Bill' },
     { date: '23/04/2025', desc: 'NEFT DR-KKBK0000987-ARJUN MEHTA-LOAN REPAYMENT FRIEND-REF11223344', ref: '11223344', amt: 6000, dir: 'Dr', bucket: 'long_neft', expectedType: 'additional_expense', expectedChannel: 'NEFT' },
     { date: '28/04/2025', desc: 'UPI/DR/514999888777/VISHWAKARMA ENT/q881293@ybl', ref: '514999888777', amt: 775, dir: 'Dr', bucket: 'unknown_merchant', expectedType: 'additional_expense', expectedChannel: 'UPI', expectedCategory: 'Uncategorised' },
   ];

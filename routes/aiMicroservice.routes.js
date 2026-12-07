@@ -37,7 +37,7 @@ const SEMVER_REGEX = /^\d{1,3}\.\d{1,3}\.\d{1,3}$/;
 // Strict ISO-8601 date validator (YYYY-MM-DD)
 const ISO_DATE_REGEX = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
 
-// Frontend AddIncomeModal.jsx exact CATEGORY_OPTIONS whitelist
+// Frontend unified shared categories whitelist
 const FRONTEND_CATEGORY_OPTIONS = [
   'Consulting',
   'Retainer',
@@ -45,53 +45,69 @@ const FRONTEND_CATEGORY_OPTIONS = [
   'Investment & Yield',
   'Infrastructure & Cloud',
   'Office Rent',
+  'House Rent',
   'Payroll & Salaries',
   'Utilities & Bills',
+  'Loans & EMI',
+  'Insurance',
+  'Credit Card Bill',
+  'Food & Dining',
+  'Shopping',
   'Operations & Travel',
   'Legal & Compliance',
+  'Cash Withdrawal',
   'General',
 ];
 
-// Direction-scoped canonical mappings supporting both V1 (11-class) and V2.2 (19-class)
+// Direction-scoped canonical mappings supporting both V1 and V2.2 classes
 const INCOME_CATEGORY_MAP = {
-  // V1 income classes
+  // Shared income classes
   'consulting': 'Consulting',
   'retainer': 'Retainer',
   'investment & yield': 'Investment & Yield',
+  'payroll & salaries': 'Payroll & Salaries',
   'general': 'General',
   // V2.2 canonical income classes
   'freelance & consulting': 'Consulting',
   'investment returns': 'Investment & Yield',
   'business income': 'Retainer',
   'rental income': 'Retainer',
-  'salary': 'General',
+  'salary': 'Payroll & Salaries',
   'other income': 'General',
 };
 
 const EXPENSE_CATEGORY_MAP = {
-  // V1 expense classes
+  // Shared expense classes
   'general': 'General',
   'infrastructure & cloud': 'Infrastructure & Cloud',
   'legal & compliance': 'Legal & Compliance',
   'office rent': 'Office Rent',
+  'house rent': 'House Rent',
   'operations & travel': 'Operations & Travel',
   'payroll & salaries': 'Payroll & Salaries',
   'software subscription': 'Software Subscription',
   'utilities & bills': 'Utilities & Bills',
-  // V2.2 canonical expense classes
+  'loans & emi': 'Loans & EMI',
+  'insurance': 'Insurance',
+  'credit card bill': 'Credit Card Bill',
+  'food & dining': 'Food & Dining',
+  'shopping': 'Shopping',
+  'cash withdrawal': 'Cash Withdrawal',
+  // V2.2 canonical & legacy UI expense classes
   'subscriptions': 'Software Subscription',
-  'housing': 'Office Rent',
+  'housing': 'House Rent',
   'utilities': 'Utilities & Bills',
   'transportation': 'Operations & Travel',
   'travel': 'Operations & Travel',
   'financial services': 'Legal & Compliance',
-  'food & dining': 'General',
-  'groceries': 'General',
-  'shopping': 'General',
+  'credit card': 'Credit Card Bill',
+  'card settlement': 'Credit Card Bill',
+  'groceries': 'Food & Dining',
   'entertainment': 'General',
   'healthcare': 'General',
   'education': 'General',
   'other expenses': 'General',
+  'miscellaneous': 'General',
 };
 
 // Defense-in-depth PII redaction patterns (emails, UPI VPAs, Indian phone numbers, cards, accounts)

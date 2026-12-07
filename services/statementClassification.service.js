@@ -23,6 +23,7 @@ const {
   detectChannel,
   extractBankReference,
   extractAndNormalizeCounterparty,
+  buildCounterpartyMatchKey,
 } = require('./descriptionNormalizer.service');
 const { paiseToDecimalString } = require('./statementAccuracyGate.service');
 
@@ -273,7 +274,10 @@ function matchUserCategoryRule(row, categoryRules) {
 
     let matched = false;
     if (rule.pattern_type === 'exact_merchant') {
-      matched = norm === pvLower || clean === pvLower;
+      matched =
+        norm === pvLower ||
+        clean === pvLower ||
+        buildCounterpartyMatchKey(norm) === buildCounterpartyMatchKey(pvLower);
     } else if (rule.pattern_type === 'token_contains') {
       matched = norm.includes(pvLower) || clean.includes(pvLower) || raw.includes(pvLower);
     } else if (rule.pattern_type === 'regex_safe') {
@@ -374,12 +378,120 @@ function inferExpenseCategory(row) {
   const dict = matchMerchantDictionaryAndRegex(row);
   if (dict) return dict.category;
   const combined = `${row.normalizedCounterparty || ''} ${row.rawDescription || ''}`;
-  if (EXPENSE_KIND_PATTERNS.rentRegex.test(combined)) return 'Office Rent';
+  if (EXPENSE_KIND_PATTERNS.officeRentRegex.test(combined)) return 'Office Rent';
+  if (EXPENSE_KIND_PATTERNS.houseRentRegex.test(combined)) return 'House Rent';
   if (EXPENSE_KIND_PATTERNS.utilityBillRegex.test(combined)) return 'Utilities & Bills';
   if (EXPENSE_KIND_PATTERNS.subscriptionRegex.test(combined)) return 'Software Subscription';
-  if (EXPENSE_KIND_PATTERNS.emiRegex.test(combined)) return 'Legal & Compliance';
-  if (EXPENSE_KIND_PATTERNS.insuranceRegex.test(combined)) return 'Legal & Compliance';
+  if (EXPENSE_KIND_PATTERNS.emiRegex.test(combined)) return 'Loans & EMI';
+  if (EXPENSE_KIND_PATTERNS.insuranceRegex.test(combined)) return 'Insurance';
   return 'General';
+}
+
+const CC_ISSUER_PATTERNS = [
+  { key: 'HDFC', label: 'HDFC', regex: /\bHDFC\b/i },
+  { key: 'SBI', label: 'SBI', regex: /\bSBI\b/i },
+  { key: 'ICICI', label: 'ICICI', regex: /\bICICI\b/i },
+  { key: 'AXIS', label: 'Axis', regex: /\bAXIS\b/i },
+  { key: 'KOTAK', label: 'Kotak', regex: /\bKOTAK\b/i },
+  { key: 'AMEX', label: 'Amex', regex: /\b(?:AMEX|AMERICAN\s*EXPRESS)\b/i },
+  { key: 'RBL', label: 'RBL', regex: /\bRBL\b/i },
+  { key: 'INDUSIND', label: 'IndusInd', regex: /\bINDUSIND\b/i },
+  { key: 'IDFC', label: 'IDFC', regex: /\bIDFC\b/i },
+  { key: 'YES', label: 'Yes Bank', regex: /\bYES\s*BANK\b/i },
+  { key: 'CITI', label: 'Citi', regex: /\bCITI\b/i },
+  { key: 'HSBC', label: 'HSBC', regex: /\bHSBC\b/i },
+  { key: 'CRED', label: 'CRED', regex: /\bCRED\b/i },
+];
+
+function extractCreditCardIdentity(rawDescription, cleanMerchant = '', bankAccount = null) {
+  if (bankAccount && bankAccount.account_type === 'credit_card') {
+    const rawBank = String(bankAccount.bank_name || 'CREDIT CARD').trim();
+    const issuerToken = rawBank.toUpperCase().split(/\s+/)[0].replace(/[^A-Z0-9]/g, '') || 'CARD';
+    const last4 = bankAccount.account_last4 && /^\d{4}$/.test(String(bankAccount.account_last4))
+      ? String(bankAccount.account_last4)
+      : null;
+    const cardKey = (last4 ? `${issuerToken}_${last4}` : issuerToken).slice(0, 80);
+    const cardLabel = last4 ? `${rawBank} •••• ${last4}` : `${rawBank} Credit Card`;
+    return { cardKey, cardLabel };
+  }
+
+  const text = `${rawDescription || ''} ${cleanMerchant || ''}`.trim();
+  let issuerKey = 'CREDIT_CARD';
+  let issuerLabel = 'Credit Card';
+  for (const iss of CC_ISSUER_PATTERNS) {
+    if (iss.regex.test(text)) {
+      issuerKey = iss.key;
+      issuerLabel = iss.label;
+      break;
+    }
+  }
+
+  let last4 = null;
+  const maskedMatch = /(?:\d{2,6}[Xx*]{2,10}|[Xx*]{4,})(\d{4})\b/.exec(text);
+  if (maskedMatch) {
+    last4 = maskedMatch[1];
+  } else {
+    const contextMatch =
+      /(?:CREDIT\s*CARD|CARD|CC|AUTO[\s-]*DEBIT)\s*(?:NO\.?|NUMBER|ENDING|#|:|-|\s){0,4}(\d{4})(?!\d)/i.exec(text);
+    if (contextMatch) {
+      last4 = contextMatch[1];
+    } else {
+      const trailingMatch = /(?<![0-9A-Za-z])(\d{4})\s*$/.exec(text);
+      if (trailingMatch && !/^20[23]\d$/.test(trailingMatch[1])) {
+        last4 = trailingMatch[1];
+      }
+    }
+  }
+
+  const cardKey = (last4 ? `${issuerKey}_${last4}` : issuerKey).slice(0, 80);
+  const cardLabel = last4
+    ? `${issuerLabel} Card •••• ${last4}`
+    : issuerKey === 'CREDIT_CARD'
+    ? 'Credit Card'
+    : `${issuerLabel} Credit Card`;
+
+  return { cardKey, cardLabel };
+}
+
+async function loadCreditCardState(clientOrPool, userId) {
+  const flagsByCardKey = new Map();
+  const autoUploadedCardKeys = new Set();
+
+  const tblCheck = await clientOrPool.query(
+    `SELECT to_regclass('public.credit_card_statement_flags') AS tbl;`
+  );
+  if (tblCheck.rows[0]?.tbl) {
+    const flagsRes = await clientOrPool.query(
+      `SELECT card_key, card_label, statements_uploaded
+       FROM credit_card_statement_flags
+       WHERE user_id = $1;`,
+      [userId]
+    );
+    for (const row of flagsRes.rows) {
+      flagsByCardKey.set(row.card_key, {
+        cardKey: row.card_key,
+        cardLabel: row.card_label,
+        statementsUploaded: Boolean(row.statements_uploaded),
+      });
+    }
+  }
+
+  const ccStmtsRes = await clientOrPool.query(
+    `SELECT ba.bank_name, ba.account_last4, ba.account_type
+     FROM statement_files sf
+     INNER JOIN bank_accounts ba
+       ON ba.id = sf.bank_account_id AND ba.user_id = sf.user_id
+     WHERE sf.user_id = $1
+       AND ba.account_type = 'credit_card'
+       AND sf.status IN ('uploaded', 'ready_for_review', 'partially_confirmed', 'confirmed');`,
+    [userId]
+  );
+  for (const row of ccStmtsRes.rows) {
+    const idInfo = extractCreditCardIdentity('', '', row);
+    autoUploadedCardKeys.add(idInfo.cardKey);
+  }
+
+  return { flagsByCardKey, autoUploadedCardKeys };
 }
 
 function clampReason(str) {
@@ -548,12 +660,14 @@ async function classifyStatementForUser(userId, statementId) {
       [userId]
     );
 
+    const creditCardState = await loadCreditCardState(client, userId);
+
     const bankAccounts = acctRes.rows;
     const categoryRules = rulesRes.rows;
     const existingSeriesByKey = new Map();
     for (const s of seriesRes.rows) {
       const acctKey = s.bank_account_id || ZERO_UUID;
-      existingSeriesByKey.set(`${acctKey}|${s.series_kind}|${s.normalized_merchant}`, s);
+      existingSeriesByKey.set(`${acctKey}|${s.series_kind}|${buildCounterpartyMatchKey(s.normalized_merchant)}`, s);
     }
 
     const accountMap = new Map(bankAccounts.map((a) => [a.id, a]));
@@ -567,6 +681,7 @@ async function classifyStatementForUser(userId, statementId) {
         dbRow.clean_merchant,
         detectedChannel
       );
+      const counterpartyMatchKey = buildCounterpartyMatchKey(normalizedCounterparty);
       return {
         id: dbRow.id,
         statementFileId: dbRow.statement_file_id,
@@ -581,6 +696,7 @@ async function classifyStatementForUser(userId, statementId) {
         bankReference,
         detectedChannel,
         normalizedCounterparty,
+        counterpartyMatchKey,
         accuracyStatus: dbRow.accuracy_status || 'passed',
         duplicateStatus: dbRow.duplicate_status || 'unique',
         isIncluded: Boolean(dbRow.is_included),
@@ -744,21 +860,42 @@ async function classifyStatementForUser(userId, statementId) {
     }
 
     // 2b: Credit Card Bill Payment
+    //     Default: Expense (additional_expense / 'Credit Card Bill') when card statements are NOT uploaded.
+    //     When user marks that card's statements as uploaded (or uploaded CC statements exist): neutral cc_bill_payment.
     for (const r of undecidedPassed()) {
       const acct = accountMap.get(r.bankAccountId);
-      const isCcAccountPayment =
-        r.direction === 'debit' &&
-        (SPECIAL_FLOW_PATTERNS.ccBillPaymentRegex.test(r.rawDescription) ||
-          (acct && acct.account_type === 'credit_card' && r.direction === 'credit'));
-      if (isCcAccountPayment) {
-        r.suggestedType = 'cc_bill_payment';
-        r.suggestedFlowType = 'cc_bill_payment';
-        r.suggestedFlowNature = 'neutral';
-        r.suggestedCategory = 'General';
-        r.classificationSource = 'regex_rule';
-        r.classificationConfidence = CLASSIFICATION_THRESHOLDS.confidence.ccBillPayment;
-        r.classificationReason = 'Credit card bill payment (neutral flow, excluded from expenses)';
-        r.needsReview = false;
+      const isCreditOnCcStatement = Boolean(acct && acct.account_type === 'credit_card' && r.direction === 'credit');
+      const isDebitCcBillPayment =
+        r.direction === 'debit' && SPECIAL_FLOW_PATTERNS.ccBillPaymentRegex.test(r.rawDescription);
+
+      if (isCreditOnCcStatement || isDebitCcBillPayment) {
+        const ccIdentity = extractCreditCardIdentity(r.rawDescription, r.cleanMerchant, acct);
+        const flag = creditCardState.flagsByCardKey.get(ccIdentity.cardKey);
+        const statementsUploaded = isCreditOnCcStatement
+          ? true
+          : flag
+          ? flag.statementsUploaded
+          : creditCardState.autoUploadedCardKeys.has(ccIdentity.cardKey);
+
+        if (statementsUploaded) {
+          r.suggestedType = 'cc_bill_payment';
+          r.suggestedFlowType = 'cc_bill_payment';
+          r.suggestedFlowNature = 'neutral';
+          r.suggestedCategory = 'Credit Card Bill';
+          r.classificationSource = 'regex_rule';
+          r.classificationConfidence = CLASSIFICATION_THRESHOLDS.confidence.ccBillPayment;
+          r.classificationReason = 'Credit card bill payment (neutral flow — card statements uploaded)';
+          r.needsReview = false;
+        } else {
+          r.suggestedType = 'additional_expense';
+          r.suggestedFlowType = 'expense';
+          r.suggestedFlowNature = 'additional';
+          r.suggestedCategory = 'Credit Card Bill';
+          r.classificationSource = 'regex_rule';
+          r.classificationConfidence = CLASSIFICATION_THRESHOLDS.confidence.ccBillPayment;
+          r.classificationReason = 'Credit card bill payment (counted as Expense; toggle if card statements are uploaded)';
+          r.needsReview = r.duplicateStatus === 'potential_manual_duplicate';
+        }
         r.recurringSeriesId = null;
         r.refundOfExtractedRowId = null;
         r.decidedByEarlyPass = true;
@@ -792,13 +929,13 @@ async function classifyStatementForUser(userId, statementId) {
       if (cr.direction !== 'credit') continue;
       const hasRefundKeyword = SPECIAL_FLOW_PATTERNS.refundRegex.test(cr.rawDescription);
 
-      // Search prior debit by same normalized counterparty (within refundMaxLookbackDays)
+      // Search prior debit by same normalized counterparty (word-order independent, within refundMaxLookbackDays)
       const matchedDebit = allDebitsChronDesc.find((dr) => {
         if (claimedOriginalDebits.has(dr.id)) return false;
         if (dr.txnDate > cr.txnDate) return false;
         const days = calendarDayDiff(cr.txnDate, dr.txnDate);
         if (days > CLASSIFICATION_THRESHOLDS.transferAndRefund.refundMaxLookbackDays) return false;
-        if (dr.normalizedCounterparty !== cr.normalizedCounterparty) return false;
+        if (dr.counterpartyMatchKey !== cr.counterpartyMatchKey) return false;
         if (hasRefundKeyword) {
           return cr.amountPaise <= dr.amountPaise;
         }
@@ -921,14 +1058,15 @@ async function classifyStatementForUser(userId, statementId) {
         if (isFriendRepaymentCredit(r)) continue;
         if (!r.statementMonth) continue;
 
-        if (!fiCandidateGroups.has(r.normalizedCounterparty)) {
-          fiCandidateGroups.set(r.normalizedCounterparty, []);
+        if (!fiCandidateGroups.has(r.counterpartyMatchKey)) {
+          fiCandidateGroups.set(r.counterpartyMatchKey, []);
         }
-        fiCandidateGroups.get(r.normalizedCounterparty).push(r);
+        fiCandidateGroups.get(r.counterpartyMatchKey).push(r);
       }
 
-      for (const [normMerchant, groupRows] of fiCandidateGroups.entries()) {
-        const existingSeries = existingSeriesByKey.get(`${acctKey}|fixed_income|${normMerchant}`);
+      for (const [matchKey, groupRows] of fiCandidateGroups.entries()) {
+        const existingSeries = existingSeriesByKey.get(`${acctKey}|fixed_income|${matchKey}`);
+        const normMerchant = existingSeries?.normalized_merchant || groupRows[0].normalizedCounterparty;
         const isUserRejected = existingSeries?.review_status === 'rejected';
         const isUserConfirmed = existingSeries?.review_status === 'confirmed';
 
@@ -1206,14 +1344,15 @@ async function classifyStatementForUser(userId, statementId) {
       const feCandidateGroups = new Map();
       for (const r of acctRows) {
         if (r.direction !== 'debit' || r.decidedByEarlyPass) continue;
-        if (!feCandidateGroups.has(r.normalizedCounterparty)) {
-          feCandidateGroups.set(r.normalizedCounterparty, []);
+        if (!feCandidateGroups.has(r.counterpartyMatchKey)) {
+          feCandidateGroups.set(r.counterpartyMatchKey, []);
         }
-        feCandidateGroups.get(r.normalizedCounterparty).push(r);
+        feCandidateGroups.get(r.counterpartyMatchKey).push(r);
       }
 
-      for (const [normMerchant, groupRows] of feCandidateGroups.entries()) {
-        const existingSeries = existingSeriesByKey.get(`${acctKey}|fixed_expense|${normMerchant}`);
+      for (const [matchKey, groupRows] of feCandidateGroups.entries()) {
+        const existingSeries = existingSeriesByKey.get(`${acctKey}|fixed_expense|${matchKey}`);
+        const normMerchant = existingSeries?.normalized_merchant || groupRows[0].normalizedCounterparty;
         if (existingSeries?.review_status === 'rejected') {
           continue;
         }
@@ -1985,7 +2124,7 @@ async function getClassificationPreviewContext(clientOrPool, userId, stmtRow, fo
   const bankAccountId = stmtRow.bank_account_id || null;
 
   // Compute account-wide covered months across all non-deleted statements of same bank_account_id
-  const [stmtsRes, seriesRes] = await Promise.all([
+  const [stmtsRes, seriesRes, creditCardState] = await Promise.all([
     clientOrPool.query(
       `SELECT statement_months
        FROM statement_files
@@ -2002,6 +2141,7 @@ async function getClassificationPreviewContext(clientOrPool, userId, stmtRow, fo
        ORDER BY series_kind ASC, expected_amount DESC;`,
       [userId, bankAccountId]
     ),
+    loadCreditCardState(clientOrPool, userId),
   ]);
 
   const monthSet = new Set();
@@ -2018,6 +2158,46 @@ async function getClassificationPreviewContext(clientOrPool, userId, stmtRow, fo
   const canDetermineFixedIncome = coveredMonths.length >= minRequired;
 
   const formattedSeries = seriesRes.rows.map(formatRecurringSeriesForPreview);
+
+  const ccBuckets = new Map();
+  for (const r of formattedRows) {
+    const isCcRow =
+      r.direction === 'debit' &&
+      (SPECIAL_FLOW_PATTERNS.ccBillPaymentRegex.test(r.rawDescription || '') ||
+        r.suggestedType === 'cc_bill_payment' ||
+        r.suggestedCategory === 'Credit Card Bill');
+    if (!isCcRow) continue;
+
+    const ccId = extractCreditCardIdentity(r.rawDescription, r.cleanMerchant, null);
+    if (!ccBuckets.has(ccId.cardKey)) {
+      const flag = creditCardState.flagsByCardKey.get(ccId.cardKey);
+      const statementsUploaded = flag
+        ? flag.statementsUploaded
+        : creditCardState.autoUploadedCardKeys.has(ccId.cardKey);
+      ccBuckets.set(ccId.cardKey, {
+        cardKey: ccId.cardKey,
+        cardLabel: flag?.cardLabel || ccId.cardLabel,
+        statementsUploaded,
+        rowCount: 0,
+        totalPaise: 0n,
+      });
+    }
+    const b = ccBuckets.get(ccId.cardKey);
+    b.rowCount++;
+    if (r.amountPaise !== null && r.amountPaise !== undefined) {
+      b.totalPaise += BigInt(r.amountPaise);
+    }
+  }
+
+  const creditCards = Array.from(ccBuckets.values())
+    .sort((a, b) => a.cardLabel.localeCompare(b.cardLabel))
+    .map((b) => ({
+      cardKey: b.cardKey,
+      cardLabel: b.cardLabel,
+      statementsUploaded: b.statementsUploaded,
+      rowCount: b.rowCount,
+      totalAmount: paiseToDecimalString(b.totalPaise),
+    }));
 
   return {
     classificationAvailable: Boolean(stmtRow.classified_at),
@@ -2042,7 +2222,114 @@ async function getClassificationPreviewContext(clientOrPool, userId, stmtRow, fo
       fixedIncome: formattedSeries.filter((s) => s.seriesKind === 'fixed_income'),
       fixedExpenses: formattedSeries.filter((s) => s.seriesKind === 'fixed_expense'),
     },
+    creditCards,
   };
+}
+
+/**
+ * Toggles whether the user also uploads credit card statements for a given cardKey.
+ * Persists in credit_card_statement_flags (migration 010) and reclassifies the statement
+ * deterministically without altering is_user_edited rows or writing to segregation.
+ */
+async function toggleCreditCardStatementsUploadedForUser(
+  userId,
+  statementId,
+  cardKey,
+  { statementsUploaded, cardLabel } = {}
+) {
+  const validStmtId = assertUuid(statementId, 'statement ID');
+  const normalizedCardKey = String(cardKey || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 80);
+
+  if (!normalizedCardKey) {
+    throw new StatementClassificationError('INVALID_CARD_KEY', 'Invalid credit card identifier.', 400);
+  }
+  if (typeof statementsUploaded !== 'boolean') {
+    throw new StatementClassificationError(
+      'INVALID_TOGGLE_VALUE',
+      'statementsUploaded must be a boolean.',
+      400
+    );
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const stmtRes = await client.query(
+      `SELECT id, status, row_count_confirmed
+       FROM statement_files
+       WHERE id = $1 AND user_id = $2;`,
+      [validStmtId, userId]
+    );
+    if (stmtRes.rows.length === 0) {
+      throw new StatementClassificationError('STATEMENT_NOT_FOUND', 'Statement not found.', 404);
+    }
+    const stmt = stmtRes.rows[0];
+    if (
+      Number(stmt.row_count_confirmed || 0) > 0 ||
+      stmt.status === 'confirmed' ||
+      stmt.status === 'partially_confirmed'
+    ) {
+      throw new StatementClassificationError(
+        'STATEMENT_ALREADY_CONFIRMED',
+        'Cannot reclassify a statement whose transactions have already been posted.',
+        409
+      );
+    }
+
+    const tblCheck = await client.query(
+      `SELECT to_regclass('public.credit_card_statement_flags') AS tbl;`
+    );
+    if (!tblCheck.rows[0]?.tbl) {
+      throw new StatementClassificationError(
+        'MIGRATION_REQUIRED',
+        'Credit card statement flag table is not migrated yet.',
+        503
+      );
+    }
+
+    const safeLabel =
+      typeof cardLabel === 'string' && cardLabel.trim()
+        ? cardLabel.trim().slice(0, 160)
+        : normalizedCardKey.replace(/_/g, ' ');
+
+    await client.query(
+      `INSERT INTO credit_card_statement_flags (
+         user_id, card_key, card_label, statements_uploaded
+       )
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id, card_key)
+       DO UPDATE SET
+         statements_uploaded = EXCLUDED.statements_uploaded,
+         card_label = COALESCE(NULLIF(EXCLUDED.card_label, ''), credit_card_statement_flags.card_label),
+         updated_at = NOW();`,
+      [userId, normalizedCardKey, safeLabel, statementsUploaded]
+    );
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  const preview = await classifyStatementForUser(userId, validStmtId);
+  const card =
+    (preview.creditCards || []).find((c) => c.cardKey === normalizedCardKey) || {
+      cardKey: normalizedCardKey,
+      cardLabel: typeof cardLabel === 'string' && cardLabel.trim() ? cardLabel.trim() : normalizedCardKey,
+      statementsUploaded,
+      rowCount: 0,
+      totalAmount: '0.00',
+    };
+
+  return { preview, card };
 }
 
 module.exports = {
@@ -2051,6 +2338,7 @@ module.exports = {
   updateExtractedRowClassificationForUser,
   respondToRecurringSeriesForUser,
   getClassificationPreviewContext,
+  toggleCreditCardStatementsUploadedForUser,
   formatRecurringSeriesForPreview,
   deriveFlowTupleFromType,
 };

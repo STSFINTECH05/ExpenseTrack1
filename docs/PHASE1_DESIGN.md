@@ -67,6 +67,7 @@ To ensure **self transfers**, **refunds**, **investments**, and **credit card bi
   Allowed values: `'fixed'`, `'additional'`, `'neutral'`.
   - Income/expense commitments use `'fixed'` (`fixed_income`, `fixed_expense`, `bill`) or `'additional'` (`additional_income`, `additional_expense`).
   - Non-income/non-expense flows (`self_transfer`, `refund`, `investment`, `cc_bill_payment`) **must** use `flow_nature = 'neutral'` and `type = flow_type`.
+  - **Credit Card Bill Payment Treatment (Phase 4A Update):** By default during statement review, detected credit card bill payments from a bank account are treated as **Expense** (`flow_type = 'expense'`, `flow_nature = 'additional'`, `category = 'Credit Card Bill'`, `excluded_from_totals = FALSE`) so card spending is captured when card statements are not uploaded. Each detected card exposes a per-card toggle (`credit_card_statement_flags`) and auto-detection when `credit_card` statements are uploaded: marking a card's statements as uploaded switches its bill payments to neutral `cc_bill_payment` (`flow_nature = 'neutral'`, `excluded_from_totals = TRUE`) to prevent double counting.
 - **`excluded_from_totals BOOLEAN GENERATED ALWAYS AS (flow_type IN ('self_transfer', 'refund', 'investment', 'cc_bill_payment')) STORED`:**
   Materialized boolean flag so every query can cleanly filter `AND excluded_from_totals = FALSE` alongside `flow_type IN ('income')` or `flow_type IN ('expense', 'bill')`.
 - **Sync & Integrity Trigger (`trg_segregation_sync_flow`):**

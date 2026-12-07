@@ -169,8 +169,25 @@ function extractAndNormalizeCounterparty(rawDescription, cleanMerchant = '', det
   };
 }
 
+/**
+ * Produces a word-order-independent deduplicated token key for matching
+ * counterparty identities (e.g. "SURESH LANDLORD" == "LANDLORD SURESH"),
+ * while keeping `normalizedCounterparty` in natural display order.
+ */
+function buildCounterpartyMatchKey(normalizedCounterparty) {
+  const raw = String(normalizedCounterparty || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!raw) return 'UNKNOWN';
+  const uniqueTokens = Array.from(new Set(raw.split(' ').filter(Boolean))).sort();
+  return uniqueTokens.join(' ') || 'UNKNOWN';
+}
+
 module.exports = {
   detectChannel,
   extractBankReference,
   extractAndNormalizeCounterparty,
+  buildCounterpartyMatchKey,
 };

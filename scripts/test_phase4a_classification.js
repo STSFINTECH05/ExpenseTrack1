@@ -376,9 +376,10 @@ function checkExpectedMatch(label, row) {
       );
     case 'cc_bill_payment':
       return (
-        row.suggestedType === 'cc_bill_payment' &&
-        row.suggestedFlowType === 'cc_bill_payment' &&
-        row.suggestedFlowNature === 'neutral'
+        row.suggestedType === 'additional_expense' &&
+        row.suggestedFlowType === 'expense' &&
+        row.suggestedFlowNature === 'additional' &&
+        row.suggestedCategory === 'Credit Card Bill'
       );
     case 'sip':
       return (
@@ -392,7 +393,7 @@ function checkExpectedMatch(label, row) {
         row.suggestedType === 'fixed_expense' &&
         row.suggestedFlowType === 'expense' &&
         row.suggestedFlowNature === 'fixed' &&
-        row.suggestedCategory === 'Office Rent'
+        row.suggestedCategory === 'House Rent'
       );
     case 'emi':
       return (
@@ -774,6 +775,81 @@ async function runTests() {
       404
     );
     console.log('  ✔ Cross-tenant classify/edit/confirm/reject blocked with 404.');
+
+    // -----------------------------------------------------------------------
+    // 5b. CC Bill Toggle + Word-Order Counterparty + CARD AUTO DEBIT
+    // -----------------------------------------------------------------------
+    console.log('▶ [5b/6] CC bill toggle (expense <-> neutral), word-order counterparty, CARD AUTO DEBIT...');
+    // First confirm stmtA defaults CC bill payment to Expense ('Credit Card Bill') and lists the card
+    assert.ok(Array.isArray(afterReclass.creditCards) && afterReclass.creditCards.length >= 1, 'creditCards summary must be present');
+    const hdfcCard = afterReclass.creditCards.find((c) => c.cardKey === 'HDFC');
+    assert.ok(hdfcCard, 'HDFC credit card should be detected');
+    assert.strictEqual(hdfcCard.statementsUploaded, false);
+
+    // Toggle HDFC card statementsUploaded = true -> flips CC bill payment row to neutral cc_bill_payment
+    const ccOnRes = await clientA.req(`/api/statements/${stmtAId}/credit-cards/${encodeURIComponent(hdfcCard.cardKey)}`, {
+      method: 'PATCH',
+      body: { statementsUploaded: true, cardLabel: hdfcCard.cardLabel },
+    });
+    assert.strictEqual(ccOnRes.status, 200);
+    assert.strictEqual(ccOnRes.body.card.statementsUploaded, true);
+    const ccRowNeutral = ccOnRes.body.preview.rows.find((r) => r.rawDescription.includes('CRED CLUB'));
+    assert.strictEqual(ccRowNeutral.suggestedType, 'cc_bill_payment');
+    assert.strictEqual(ccRowNeutral.suggestedFlowType, 'cc_bill_payment');
+    assert.strictEqual(ccRowNeutral.suggestedFlowNature, 'neutral');
+    // User-edited row on stmtA must STILL be preserved after CC toggle reclassify
+    const preservedUserRow = ccOnRes.body.preview.rows.find((r) => r.id === uncatRow.id);
+    assert.strictEqual(preservedUserRow.isUserEdited, true);
+    assert.strictEqual(preservedUserRow.suggestedCategory, 'Operations & Travel');
+
+    // Toggle HDFC card statementsUploaded = false -> flips back to additional_expense + 'Credit Card Bill'
+    const ccOffRes = await clientA.req(`/api/statements/${stmtAId}/credit-cards/${encodeURIComponent(hdfcCard.cardKey)}`, {
+      method: 'PATCH',
+      body: { statementsUploaded: false },
+    });
+    assert.strictEqual(ccOffRes.status, 200);
+    assert.strictEqual(ccOffRes.body.card.statementsUploaded, false);
+    const ccRowExpense = ccOffRes.body.preview.rows.find((r) => r.rawDescription.includes('CRED CLUB'));
+    assert.strictEqual(ccRowExpense.suggestedType, 'additional_expense');
+    assert.strictEqual(ccRowExpense.suggestedCategory, 'Credit Card Bill');
+
+    // Cross-user 404 on CC toggle
+    assert.strictEqual(
+      (await clientB.req(`/api/statements/${stmtAId}/credit-cards/HDFC`, {
+        method: 'PATCH',
+        body: { statementsUploaded: true },
+      })).status,
+      404
+    );
+
+    // Word-order counterparty ("SURESH LANDLORD" vs "LANDLORD SURESH") + "CARD AUTO DEBIT"
+    const acctC2 = (await clientC.req('/api/bank-accounts', {
+      method: 'POST',
+      body: { bankName: 'Kotak Bank', accountLast4: '9012', accountType: 'savings' },
+    })).body.data;
+    const wordOrderCsv = [
+      'Txn Date,Particulars,Ref No,Amount,Dr/Cr',
+      '05/01/2025,IMPS/509123456701/LANDLORD SURESH/RENT JAN,W1,22000.00,Dr',
+      '05/02/2025,IMPS/509123456702/SURESH LANDLORD/RENT FEB,W2,22000.00,Dr',
+      '05/03/2025,IMPS/509123456703/LANDLORD SURESH/RENT MAR,W3,22000.00,Dr',
+      '18/03/2025,SBI CARD AUTO DEBIT 7788,W4,11500.00,Dr',
+    ].join('\n');
+    const stmtWordOrder = await uploadAndExtractCsv(clientC, {
+      bankAccountId: acctC2.id,
+      filename: 'kotak_wordorder.csv',
+      csvText: wordOrderCsv,
+    });
+    const classWordOrder = (await clientC.req(`/api/statements/${stmtWordOrder}/classify`, { method: 'POST', body: {} })).body.preview;
+    const sureshSeries = classWordOrder.recurringSeries.fixedExpenses.filter((s) =>
+      s.normalizedMerchant.includes('LANDLORD') || s.normalizedMerchant.includes('SURESH')
+    );
+    assert.strictEqual(sureshSeries.length, 1, 'SURESH LANDLORD and LANDLORD SURESH must group into 1 series');
+    assert.strictEqual(sureshSeries[0].occurrenceCount, 3);
+    assert.strictEqual(sureshSeries[0].category, 'House Rent');
+    assert.strictEqual(classWordOrder.rows[3].detectedChannel, 'CARD');
+    assert.strictEqual(classWordOrder.rows[3].suggestedType, 'additional_expense');
+    assert.strictEqual(classWordOrder.rows[3].suggestedCategory, 'Credit Card Bill');
+    console.log('  ✔ CC toggle, user-edit preservation, word-order counterparty grouping & CARD AUTO DEBIT verified.');
 
     // -----------------------------------------------------------------------
     // 6. Zero Writes to `segregation` Ledger

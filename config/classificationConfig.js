@@ -8,14 +8,20 @@
  */
 
 const CANONICAL_CATEGORIES = Object.freeze([
-  'Payroll & Salaries',
   'Consulting',
   'Retainer',
   'Software Subscription',
   'Investment & Yield',
   'Infrastructure & Cloud',
   'Office Rent',
+  'House Rent',
+  'Payroll & Salaries',
   'Utilities & Bills',
+  'Loans & EMI',
+  'Insurance',
+  'Credit Card Bill',
+  'Food & Dining',
+  'Shopping',
   'Operations & Travel',
   'Legal & Compliance',
   'Cash Withdrawal',
@@ -99,7 +105,7 @@ const CHANNEL_PATTERNS = Object.freeze([
   { channel: 'EMI', regex: /(?:^|[\s/_\-*])EMI(?:$|[\s/_\-*:])/i },
   { channel: 'ATM', regex: /(?:^|[\s/_\-*])(?:ATM|ATW|NWD|CASH\s*WDL|CASH\s*WITHDRAWAL|NFS\s*CASH)(?:$|[\s/_\-*:])/i },
   { channel: 'POS', regex: /(?:^|[\s/_\-*])(?:POS|ECOM|PURCHASE\s+POS)(?:$|[\s/_\-*:])/i },
-  { channel: 'CARD', regex: /(?:^|[\s/_\-*])(?:VISA|MASTERCARD|RUPAY|DEBIT\s*CARD|CREDIT\s*CARD|DC\s*POS|CC\s*PAY)(?:$|[\s/_\-*:])/i },
+  { channel: 'CARD', regex: /(?:^|[\s/_\-*])(?:VISA|MASTERCARD|RUPAY|DEBIT\s*CARD|CREDIT\s*CARD|CARD\s*AUTO[\s-]*DEBIT|CARD\s*BILL|DC\s*POS|CC\s*PAY)(?:$|[\s/_\-*:])/i },
   { channel: 'CHEQUE', regex: /(?:^|[\s/_\-*])(?:CHQ|CHEQUE|CLG|CLEARING)(?:$|[\s/_\-*:])/i },
   { channel: 'INTEREST', regex: /(?:^|[\s/_\-*])(?:INT\.?\s*PD|INTEREST\s*(?:PAID|CREDIT|CR)|SB\s*INT)(?:$|[\s/_\-*:])/i },
   { channel: 'CHARGES', regex: /(?:^|[\s/_\-*])(?:CHG|CHARGES|MIN\s*BAL|SMS\s*ALERT|ANNUAL\s*FEE|MAINT\s*CHG|PENALTY)(?:$|[\s/_\-*:])/i },
@@ -140,14 +146,16 @@ const EXCLUSION_PATTERNS = Object.freeze({
 const SPECIAL_FLOW_PATTERNS = Object.freeze({
   selfTransferKeywordRegex: /\b(?:SELF\s*TRANSFER|OWN\s*ACCOUNT|OWN\s*A\/?C|INTERNAL\s*TRANSFER|TRF\s*TO\s*SELF|TRANSFER\s*TO\s*SELF|SELF\s*TRF|SAVINGS\s*TO\s*CURRENT|CURRENT\s*TO\s*SAVINGS|SWEEP\s*TRF)\b/i,
   transferChannelOrKeywordRegex: /\b(?:NEFT|IMPS|RTGS|UPI|TRF|TRANSFER|SELF|OWN\s*A\/?C|OWN\s*ACCOUNT)\b/i,
-  ccBillPaymentRegex: /\b(?:CRED\s*CLUB|CRED\.CLUB|CRED\s*PAY|CREDIT\s*CARD\s*(?:BILL|PAY|PAYMENT|AUTOPAY)|CC\s*(?:BILL|PAY|PAYMENT)|CARD\s*BILL\s*PAY|SBI\s*CARD|HDFC\s*(?:BANK\s*)?CARD|ICICI\s*(?:BANK\s*)?CARD|AXIS\s*(?:BANK\s*)?CARD|AMEX\s*(?:BILL|CARD)|RBL\s*CARD|KOTAK\s*CARD|AUTOPAY\s*CC)\b/i,
+  ccBillPaymentRegex: /\b(?:CRED\s*CLUB|CRED\.CLUB|CRED\s*PAY|CREDIT\s*CARD[^\n]*?AUTO[\s-]*DEBIT|CARD\s*AUTO[\s-]*DEBIT|AUTO[\s-]*DEBIT\s*(?:CC|CREDIT\s*CARD|CARD)|CREDIT\s*CARD\s*(?:BILL|PAY|PAYMENT|AUTOPAY)|CC\s*(?:BILL|PAY|PAYMENT)|CARD\s*BILL\s*PAY|SBI\s*CARD|HDFC\s*(?:BANK\s*)?CARD|ICICI\s*(?:BANK\s*)?CARD|AXIS\s*(?:BANK\s*)?CARD|AMEX\s*(?:BILL|CARD)|RBL\s*CARD|KOTAK\s*CARD|AUTOPAY\s*CC)\b/i,
   investmentRegex: /\b(?:ZERODHA\s*COIN|COIN\s*BY\s*ZERODHA|ZERODHA|GROWW|KUVERA|MFCENTRAL|CAMS|KFINTECH|MUTUAL\s*FUND|MF\s*SIP|SIP\s*DEBIT|PPFAS|PARAG\s*PARIKH|NIPPON\s*INDIA\s*MF|HDFC\s*MF|SBI\s*MF|ICICI\s*PRU\s*MF|AXIS\s*MF|MIRAE\s*ASSET|QUANT\s*MF|MOTILAL\s*OSWAL|SMALLCASE|INDMONEY|UPSTOX|ANGEL\s*ONE|NPS\s*CONTRIBUTION|PPF\s*DEPOSIT|SOVEREIGN\s*GOLD)\b/i,
   refundRegex: /\b(?:REFUND|REVERSAL|CHARGEBACK|CASHBACK\s*REV|FAILED\s*TXN\s*REV|AUTO\s*REV|REV\/|ORDER\s*RETURN|MERCHANT\s*REFUND)\b/i,
   cashWithdrawalRegex: /\b(?:ATM\s*WDL|ATM\s*WITHDRAWAL|ATW|CASH\s*WDL|CASH\s*WITHDRAWAL|CASH\s*DISPENSE|NWD|NFS\s*CASH|SELF\s*CASH\s*WDL)\b/i,
 });
 
 const EXPENSE_KIND_PATTERNS = Object.freeze({
-  rentRegex: /\b(?:RENT|HOUSE\s*RENT|OFFICE\s*RENT|LEASE\s*RENT|LANDLORD|NOBROKER|MYGATE\s*RENT|CRED\s*RENT|COWORK|WEWORK|91SPRINGBOARD)\b/i,
+  officeRentRegex: /\b(?:OFFICE\s*RENT|COMMERCIAL\s*RENT|COWORK|WEWORK|91SPRINGBOARD|AWFIS|WORKSPACE\s*RENT)\b/i,
+  houseRentRegex: /\b(?:HOUSE\s*RENT|FLAT\s*RENT|HOME\s*RENT|APARTMENT\s*RENT|LANDLORD|NOBROKER|MYGATE\s*RENT|CRED\s*RENT|PG\s*RENT|HOSTEL\s*RENT|LEASE\s*RENT|RENT)\b/i,
+  rentRegex: /\b(?:OFFICE\s*RENT|COMMERCIAL\s*RENT|COWORK|WEWORK|91SPRINGBOARD|AWFIS|WORKSPACE\s*RENT|HOUSE\s*RENT|FLAT\s*RENT|HOME\s*RENT|APARTMENT\s*RENT|LANDLORD|NOBROKER|MYGATE\s*RENT|CRED\s*RENT|PG\s*RENT|HOSTEL\s*RENT|LEASE\s*RENT|RENT)\b/i,
   emiRegex: /\b(?:EMI|HOME\s*LOAN|CAR\s*LOAN|AUTO\s*LOAN|PERSONAL\s*LOAN|EDUCATION\s*LOAN|BAJAJ\s*FINSERV|BAJAJ\s*FINANCE|HDFC\s*LTD|LIC\s*HOUSING|TATA\s*CAPITAL|LOAN\s*REPAYMENT)\b/i,
   insuranceRegex: /\b(?:LIC|HDFC\s*LIFE|ICICI\s*PRU|SBI\s*LIFE|MAX\s*LIFE|HDFC\s*ERGO|STAR\s*HEALTH|NIVA\s*BUPA|ACKO|DIGIT\s*INSURANCE|BAJAJ\s*ALLIANZ|INSURANCE|TERM\s*PLAN|HEALTH\s*POLICY)\b/i,
   subscriptionRegex: /\b(?:NETFLIX|SPOTIFY|AMAZON\s*PRIME|PRIME\s*VIDEO|HOTSTAR|DISNEY|YOUTUBE\s*PREMIUM|APPLE\.?COM|GOOGLE\s*ONE|ICLOUD|ADOBE|FIGMA|NOTION|CHATGPT|OPENAI|GITHUB|SLACK|ZOOM|MICROSOFT\s*365|CANVA|ZEE5|SONYLIV|SUBSCRIPTION|MEMBERSHIP)\b/i,
@@ -160,8 +168,9 @@ const MERCHANT_DICTIONARY = Object.freeze([
   { pattern: /\b(?:RETAINER|MONTHLY\s*RETAINER)\b/i, category: 'Retainer', direction: 'credit' },
   { pattern: /\b(?:CONSULTING|ADVISORY|FREELANCE)\b/i, category: 'Consulting', direction: 'credit' },
 
-  // Office Rent & Housing
-  { pattern: EXPENSE_KIND_PATTERNS.rentRegex, category: 'Office Rent', direction: 'debit' },
+  // Office Rent & House Rent (check Office Rent before generic House Rent)
+  { pattern: EXPENSE_KIND_PATTERNS.officeRentRegex, category: 'Office Rent', direction: 'debit' },
+  { pattern: EXPENSE_KIND_PATTERNS.houseRentRegex, category: 'House Rent', direction: 'debit' },
 
   // Utilities & Bills
   { pattern: EXPENSE_KIND_PATTERNS.utilityBillRegex, category: 'Utilities & Bills', direction: 'debit' },
@@ -172,9 +181,13 @@ const MERCHANT_DICTIONARY = Object.freeze([
   // Infrastructure & Cloud
   { pattern: /\b(?:AWS|AMAZON\s*WEB\s*SERVICES|GOOGLE\s*CLOUD|GCP|AZURE|CLOUDFLARE|VERCEL|DIGITALOCEAN|HEROKU|NETLIFY|DATADOG|SENTRY)\b/i, category: 'Infrastructure & Cloud', direction: 'debit' },
 
-  // Legal & Compliance / EMI / Insurance
-  { pattern: EXPENSE_KIND_PATTERNS.emiRegex, category: 'Legal & Compliance', direction: 'debit' },
-  { pattern: EXPENSE_KIND_PATTERNS.insuranceRegex, category: 'Legal & Compliance', direction: 'debit' },
+  // Loans & EMI (checked before Insurance so LIC HOUSING matches Loans & EMI)
+  { pattern: EXPENSE_KIND_PATTERNS.emiRegex, category: 'Loans & EMI', direction: 'debit' },
+
+  // Insurance
+  { pattern: EXPENSE_KIND_PATTERNS.insuranceRegex, category: 'Insurance', direction: 'debit' },
+
+  // Legal & Compliance
   { pattern: /\b(?:CLEARTAX|VAKILSEARCH|GST\s*PAYMENT|INCOME\s*TAX|CHALLAN|ADVOCATE|LEGAL\s*FEE|AUDIT\s*FEE|CHARTERED\s*ACCOUNTANT)\b/i, category: 'Legal & Compliance', direction: 'debit' },
 
   // Operations & Travel
@@ -184,8 +197,14 @@ const MERCHANT_DICTIONARY = Object.freeze([
   { pattern: /\b(?:INT\.?\s*PD|INTEREST\s*(?:PAID|CREDIT|CR)|SB\s*INT|DIVIDEND|FD\s*INTEREST)\b/i, category: 'Investment & Yield', direction: 'credit' },
   { pattern: SPECIAL_FLOW_PATTERNS.investmentRegex, category: 'Investment & Yield', direction: 'both' },
 
-  // General consumer / food / groceries / shopping / bank fees
-  { pattern: /\b(?:SWIGGY|ZOMATO|BLINKIT|ZEPTO|INSTAMART|BIGBASKET|DMART|AMAZON\s*IN|FLIPKART|MYNTRA|AJIO|BOOKMYSHOW|PHARMEASY|APOLLO\s*PHARMACY|1MG|STARBUCKS|CAFE\s*COFFEE)\b/i, category: 'General', direction: 'debit' },
+  // Food & Dining (incl. groceries)
+  { pattern: /\b(?:SWIGGY|ZOMATO|BLINKIT|ZEPTO|INSTAMART|BIGBASKET|DMART|STARBUCKS|CAFE\s*COFFEE|MCDONALD|DOMINOS|PIZZA\s*HUT|KFC|BURGER\s*KING|RESTAURANT|FOOD|DINING)\b/i, category: 'Food & Dining', direction: 'debit' },
+
+  // Shopping
+  { pattern: /\b(?:AMAZON\s*IN|AMAZON\s*INDIA|AMZN|FLIPKART|MYNTRA|AJIO|NYKAA|MEESHO|TATACLIQ|RELIANCE\s*DIGITAL|CROMA|DECATHLON)\b/i, category: 'Shopping', direction: 'debit' },
+
+  // General consumer / pharmacy / entertainment / bank fees
+  { pattern: /\b(?:BOOKMYSHOW|PHARMEASY|APOLLO\s*PHARMACY|1MG)\b/i, category: 'General', direction: 'debit' },
   { pattern: /\b(?:SMS\s*ALERT|MIN\s*BAL|MAINT\s*CHG|BANK\s*CHARGES|ANNUAL\s*FEE)\b/i, category: 'General', direction: 'debit' },
 ]);
 

@@ -30,6 +30,7 @@ const {
   classifyStatementForUser,
   updateExtractedRowClassificationForUser,
   respondToRecurringSeriesForUser,
+  toggleCreditCardStatementsUploadedForUser,
 } = require('../services/statementClassification.service');
 
 function handleRouteError(res, err) {
@@ -290,6 +291,28 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
         message: result.savedRule
           ? `Row updated and rule applied to ${result.updatedSimilarCount} similar row(s).`
           : 'Row classification updated for review.',
+        ...result,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // PATCH /api/statements/:id/credit-cards/:cardKey (Phase 4A - Per-card CC statement uploaded toggle)
+  router.patch('/:id/credit-cards/:cardKey', uploadLimiter, async (req, res) => {
+    try {
+      const result = await toggleCreditCardStatementsUploadedForUser(
+        req.user.id,
+        req.params.id,
+        req.params.cardKey,
+        req.body || {}
+      );
+      return res.status(200).json({
+        success: true,
+        ledgerPosted: false,
+        message: result.card.statementsUploaded
+          ? `${result.card.cardLabel}: marked card statements uploaded (neutral CC bill payment).`
+          : `${result.card.cardLabel}: marked card statements not uploaded (counted as Expense).`,
         ...result,
       });
     } catch (err) {
