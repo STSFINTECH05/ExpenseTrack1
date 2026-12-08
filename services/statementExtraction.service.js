@@ -20,6 +20,7 @@ const {
   clearInMemoryPdfPassword,
 } = require('./statementPasswordCache.service');
 const { getClassificationPreviewContext } = require('./statementClassification.service');
+const { computeStatementWitnessKeys } = require('../utils/statementWitness');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const IMAGE_ONLY_FORMATS = new Set(['jpg', 'png', 'heic', 'photo_group']);
@@ -144,6 +145,8 @@ function formatPreviewStatement(row) {
     rowCountExtracted: Number(row.row_count_extracted || 0),
     rowCountFailed: Number(row.row_count_failed || 0),
     rowCountConfirmed: Number(row.row_count_confirmed || 0),
+    confirmedAt: row.confirmed_at || null,
+    lastPostedImportJobId: row.last_posted_import_job_id || null,
     extractedAt: row.extracted_at || null,
     classifiedAt: row.classified_at || null,
     classificationSummary: row.classification_summary || null,
@@ -184,8 +187,13 @@ function formatExtractedRowForPreview(row) {
         : null,
     duplicateStatus: row.duplicate_status || 'unique',
     duplicateOfSegregationId: row.duplicate_of_segregation_id || null,
+    witnessKey: row.witness_key || null,
     isIncluded: Boolean(row.is_included),
     isUserEdited: Boolean(row.is_user_edited),
+    isSkipped: Boolean(row.is_skipped),
+    skippedAt: row.skipped_at || null,
+    postedSegregationId: row.posted_segregation_id || null,
+    postedAt: row.posted_at || null,
     suggestedType: row.suggested_type || null,
     suggestedFlowType: row.suggested_flow_type || null,
     suggestedFlowNature: row.suggested_flow_nature || null,
@@ -297,24 +305,70 @@ function buildRowFingerprints(userId, stmt, evaluatedRows) {
   });
 }
 
-async function detectDuplicatesReadOnly(client, userId, statementId, evaluatedRows, fingerprints) {
-  // 1. Layer 2: Exact statement overlap against OTHER statement_files of the same user
+async function detectDuplicatesReadOnly(client, userId, statementId, evaluatedRows, fingerprints, witnessKeys = []) {
+  // 1. Layer 2: Exact statement overlap against posted witnesses first, then other extracted statements
+  const uniqueWitnessKeys = Array.from(new Set((witnessKeys || []).filter(Boolean)));
   const uniqueFps = Array.from(new Set(fingerprints));
-  const exactMatchMap = new Map();
+  const witnessMatchMap = new Map();
+  const fpMatchMap = new Map();
+
+  if (uniqueWitnessKeys.length > 0) {
+    const witnessMatches = await client.query(
+      `SELECT witness_key, segregation_id, statement_file_id
+       FROM statement_transaction_witnesses
+       WHERE user_id = $1
+         AND statement_file_id <> $2
+         AND witness_key = ANY($3::char(64)[])
+       ORDER BY created_at ASC;`,
+      [userId, statementId, uniqueWitnessKeys]
+    );
+    for (const w of witnessMatches.rows) {
+      if (!witnessMatchMap.has(w.witness_key)) {
+        witnessMatchMap.set(w.witness_key, {
+          postedSegregationId: w.segregation_id || null,
+          otherStatementId: w.statement_file_id,
+        });
+      }
+    }
+
+    const rowWitnessMatches = await client.query(
+      `SELECT er.witness_key, er.posted_segregation_id, er.statement_file_id
+       FROM extracted_rows er
+       INNER JOIN statement_files sf
+         ON sf.id = er.statement_file_id AND sf.user_id = er.user_id
+       WHERE er.user_id = $1
+         AND er.statement_file_id <> $2
+         AND er.witness_key = ANY($3::char(64)[])
+         AND sf.status IN ('ready_for_review', 'partially_confirmed', 'confirmed')
+       ORDER BY (er.posted_segregation_id IS NOT NULL) DESC, er.created_at ASC;`,
+      [userId, statementId, uniqueWitnessKeys]
+    );
+    for (const m of rowWitnessMatches.rows) {
+      if (!witnessMatchMap.has(m.witness_key)) {
+        witnessMatchMap.set(m.witness_key, {
+          postedSegregationId: m.posted_segregation_id || null,
+          otherStatementId: m.statement_file_id,
+        });
+      }
+    }
+  }
 
   if (uniqueFps.length > 0) {
     const stmtMatches = await client.query(
-      `SELECT row_fingerprint, posted_segregation_id, statement_file_id
-       FROM extracted_rows
-       WHERE user_id = $1
-         AND statement_file_id <> $2
-         AND row_fingerprint = ANY($3::char(64)[])
-       ORDER BY (posted_segregation_id IS NOT NULL) DESC, created_at ASC;`,
+      `SELECT er.row_fingerprint, er.posted_segregation_id, er.statement_file_id
+       FROM extracted_rows er
+       INNER JOIN statement_files sf
+         ON sf.id = er.statement_file_id AND sf.user_id = er.user_id
+       WHERE er.user_id = $1
+         AND er.statement_file_id <> $2
+         AND er.row_fingerprint = ANY($3::char(64)[])
+         AND sf.status IN ('ready_for_review', 'partially_confirmed', 'confirmed')
+       ORDER BY (er.posted_segregation_id IS NOT NULL) DESC, er.created_at ASC;`,
       [userId, statementId, uniqueFps]
     );
     for (const m of stmtMatches.rows) {
-      if (!exactMatchMap.has(m.row_fingerprint)) {
-        exactMatchMap.set(m.row_fingerprint, {
+      if (!fpMatchMap.has(m.row_fingerprint)) {
+        fpMatchMap.set(m.row_fingerprint, {
           postedSegregationId: m.posted_segregation_id || null,
           otherStatementId: m.statement_file_id,
         });
@@ -353,10 +407,12 @@ async function detectDuplicatesReadOnly(client, userId, statementId, evaluatedRo
 
   return evaluatedRows.map((row, i) => {
     const fp = fingerprints[i];
-    const exactMatch = exactMatchMap.get(fp);
+    const wk = witnessKeys[i] || null;
+    const exactMatch = (wk && witnessMatchMap.get(wk)) || fpMatchMap.get(fp);
     if (exactMatch) {
       return {
         rowFingerprint: fp,
+        witnessKey: wk,
         duplicateStatus: 'exact_statement_duplicate',
         duplicateOfSegregationId: exactMatch.postedSegregationId,
         isIncluded: false,
@@ -370,6 +426,7 @@ async function detectDuplicatesReadOnly(client, userId, statementId, evaluatedRo
       if (manualMatch) {
         return {
           rowFingerprint: fp,
+          witnessKey: wk,
           duplicateStatus: 'potential_manual_duplicate',
           duplicateOfSegregationId: manualMatch.id,
           // Mandatory rule: manual matches are flagged ONLY, never skipped automatically
@@ -380,6 +437,7 @@ async function detectDuplicatesReadOnly(client, userId, statementId, evaluatedRo
 
     return {
       rowFingerprint: fp,
+      witnessKey: wk,
       duplicateStatus: 'unique',
       duplicateOfSegregationId: null,
       isIncluded: row.accuracyStatus === 'passed',
@@ -580,6 +638,7 @@ async function extractStatementForUser(userId, statementId, { password = null } 
   });
 
   const fingerprints = buildRowFingerprints(userId, stmt, accuracy.rows);
+  const witnessKeys = computeStatementWitnessKeys(userId, stmt.bank_account_id || null, accuracy.rows);
 
   const client = await pool.connect();
   try {
@@ -605,7 +664,8 @@ async function extractStatementForUser(userId, statementId, { password = null } 
       userId,
       validId,
       accuracy.rows,
-      fingerprints
+      fingerprints,
+      witnessKeys
     );
 
     await client.query(
@@ -686,7 +746,7 @@ async function extractStatementForUser(userId, statementId, { password = null } 
            suggested_type, suggested_flow_type, suggested_flow_nature, suggested_category,
            classification_source, classification_confidence,
            precision_flagged, extraction_confidence, accuracy_status, accuracy_errors,
-           row_fingerprint, duplicate_status, duplicate_of_segregation_id,
+           row_fingerprint, witness_key, duplicate_status, duplicate_of_segregation_id,
            is_included
          )
          VALUES (
@@ -698,8 +758,8 @@ async function extractStatementForUser(userId, statementId, { password = null } 
            NULL, NULL, NULL, NULL,
            NULL, NULL,
            $18, $19, $20, $21::jsonb,
-           $22, $23, $24,
-           $25
+           $22, $23, $24, $25,
+           $26
          );`,
         [
           validId,
@@ -724,6 +784,7 @@ async function extractStatementForUser(userId, statementId, { password = null } 
           r.accuracyStatus,
           JSON.stringify(r.accuracyErrors),
           dup.rowFingerprint,
+          dup.witnessKey,
           dup.duplicateStatus,
           dup.duplicateOfSegregationId,
           dup.isIncluded,
@@ -895,6 +956,30 @@ async function getStatementPreviewForUser(userId, statementId) {
     formattedRows
   );
 
+  const ledgerPostingEnabled =
+    String(process.env.ENABLE_STATEMENT_LEDGER_POSTING || '').toLowerCase() === 'true';
+
+  const lastJobRes = stmtRes.rows[0].last_posted_import_job_id
+    ? await pool.query(
+        `SELECT id, status, rows_posted, rows_skipped_duplicate, rows_skipped_review, completed_at, undone_at
+         FROM import_jobs
+         WHERE id = $1 AND user_id = $2;`,
+        [stmtRes.rows[0].last_posted_import_job_id, userId]
+      )
+    : { rows: [] };
+
+  const lastPostingJob = lastJobRes.rows[0]
+    ? {
+        id: lastJobRes.rows[0].id,
+        status: lastJobRes.rows[0].status,
+        rowsPosted: Number(lastJobRes.rows[0].rows_posted || 0),
+        rowsSkippedDuplicate: Number(lastJobRes.rows[0].rows_skipped_duplicate || 0),
+        rowsSkippedReview: Number(lastJobRes.rows[0].rows_skipped_review || 0),
+        completedAt: lastJobRes.rows[0].completed_at || null,
+        undoneAt: lastJobRes.rows[0].undone_at || null,
+      }
+    : null;
+
   return {
     statement: stmt,
     monthSummaries,
@@ -903,7 +988,9 @@ async function getStatementPreviewForUser(userId, statementId) {
       exactStatementDuplicates,
       potentialManualDuplicates,
     },
-    ledgerPosted: false,
+    ledgerPosted: stmt.status === 'confirmed' || stmt.status === 'partially_confirmed',
+    ledgerPostingEnabled,
+    lastPostingJob,
     ...classificationContext,
   };
 }

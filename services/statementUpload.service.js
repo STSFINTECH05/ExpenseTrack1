@@ -116,6 +116,8 @@ function formatPublicStatement(row, pages = []) {
     rowCountExtracted: Number(row.row_count_extracted || 0),
     rowCountFailed: Number(row.row_count_failed || 0),
     rowCountConfirmed: Number(row.row_count_confirmed || 0),
+    confirmedAt: row.confirmed_at || null,
+    lastPostedImportJobId: row.last_posted_import_job_id || null,
     extractedAt: row.extracted_at || null,
     classifiedAt: row.classified_at || null,
     classificationSummary: row.classification_summary || null,

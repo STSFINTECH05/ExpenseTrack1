@@ -20,6 +20,7 @@ const {
   purgeExpiredStatementFiles,
 } = require('./services/statementStorage.service');
 const { getIstTodayString, getIstCurrentTimeString, formatCalendarDate } = require('./utils/istDate');
+const { LINKED_REFUNDS_CTE } = require('./utils/ledgerTotals');
 
 const isDatabaseConfigured = Boolean(process.env.DATABASE_URL);
 
@@ -381,14 +382,32 @@ app.get(['/api/segregation', '/api/finance-records'], authenticate, async (req, 
     const { type } = req.query;
 
     const selectSegregation = type
-      ? `SELECT id, type, flow_type, flow_nature, excluded_from_totals, source_type, is_user_edited, name, description, date, time, schedule, category, associated_wallet, wallet_id, amount, user_id, created_at
-         FROM segregation
-         WHERE user_id = $1 AND type = $2
-         ORDER BY date DESC, created_at DESC;`
-      : `SELECT id, type, flow_type, flow_nature, excluded_from_totals, source_type, is_user_edited, name, description, date, time, schedule, category, associated_wallet, wallet_id, amount, user_id, created_at
-         FROM segregation
-         WHERE user_id = $1
-         ORDER BY date DESC, created_at DESC;`;
+      ? `SELECT s.id, s.type, s.flow_type, s.flow_nature, s.excluded_from_totals, s.source_type,
+                s.source_statement_id, s.source_extracted_row_id, s.bank_account_id,
+                s.import_job_id, s.refund_of_segregation_id,
+                orig.category AS refund_target_category,
+                orig.flow_nature AS refund_target_flow_nature,
+                orig.amount AS refund_target_amount,
+                s.is_user_edited, s.name, s.description, s.date, s.time, s.schedule, s.category,
+                s.associated_wallet, s.wallet_id, s.amount, s.user_id, s.created_at
+         FROM segregation s
+         LEFT JOIN segregation orig
+           ON orig.id = s.refund_of_segregation_id AND orig.user_id = s.user_id
+         WHERE s.user_id = $1 AND s.type = $2
+         ORDER BY s.date DESC, s.created_at DESC;`
+      : `SELECT s.id, s.type, s.flow_type, s.flow_nature, s.excluded_from_totals, s.source_type,
+                s.source_statement_id, s.source_extracted_row_id, s.bank_account_id,
+                s.import_job_id, s.refund_of_segregation_id,
+                orig.category AS refund_target_category,
+                orig.flow_nature AS refund_target_flow_nature,
+                orig.amount AS refund_target_amount,
+                s.is_user_edited, s.name, s.description, s.date, s.time, s.schedule, s.category,
+                s.associated_wallet, s.wallet_id, s.amount, s.user_id, s.created_at
+         FROM segregation s
+         LEFT JOIN segregation orig
+           ON orig.id = s.refund_of_segregation_id AND orig.user_id = s.user_id
+         WHERE s.user_id = $1
+         ORDER BY s.date DESC, s.created_at DESC;`;
 
     const params = type ? [userId, type] : [userId];
     const result = await pool.query(selectSegregation, params);
@@ -397,6 +416,10 @@ app.get(['/api/segregation', '/api/finance-records'], authenticate, async (req, 
     const formattedRows = rows.map((row) => ({
       ...row,
       amount: parseFloat(row.amount) || 0,
+      refund_target_amount:
+        row.refund_target_amount !== null && row.refund_target_amount !== undefined
+          ? parseFloat(row.refund_target_amount)
+          : null,
       date: formatCalendarDate(row.date),
       excluded_from_totals: Boolean(row.excluded_from_totals) || NEUTRAL_FLOW_TYPES.includes(row.flow_type || row.type),
     }));
@@ -992,14 +1015,24 @@ app.get(['/api/dashboard/summary', '/api/summary'], authenticate, async (req, re
       [userId]
     );
 
-    // Total expense from segregation (excludes neutral flow types)
+    // Total expense from segregation (excludes neutral flow types, NET of linked refunds)
     const expenseRes = await pool.query(
-      `SELECT COALESCE(SUM(amount), 0) AS total_expense
-       FROM segregation
-       WHERE user_id = $1
-         AND COALESCE(excluded_from_totals, FALSE) = FALSE
-         AND COALESCE(flow_type, 'expense') IN ('expense', 'bill')
-         AND type IN ('additional_expense', 'fixed_expense', 'bill');`,
+      `WITH ${LINKED_REFUNDS_CTE}
+       SELECT (
+         COALESCE((
+           SELECT SUM(amount)
+           FROM segregation
+           WHERE user_id = $1
+             AND COALESCE(excluded_from_totals, FALSE) = FALSE
+             AND COALESCE(flow_type, 'expense') IN ('expense', 'bill')
+             AND type IN ('additional_expense', 'fixed_expense', 'bill')
+         ), 0)
+         -
+         COALESCE((
+           SELECT SUM(effective_refund_amount)
+           FROM linked_refunds
+         ), 0)
+       ) AS total_expense;`,
       [userId]
     );
 

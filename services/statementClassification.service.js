@@ -203,8 +203,14 @@ function detectStepChange(sortedItems, { minBefore, minAfter, minDeltaRatio, wit
   let best = null;
 
   for (let k = minBefore; k <= sortedItems.length - minAfter; k++) {
-    const beforeAmts = sortedItems.slice(0, k).map((x) => x.amountPaise);
-    const afterAmts = sortedItems.slice(k).map((x) => x.amountPaise);
+    const beforeItems = sortedItems.slice(0, k);
+    const afterItems = sortedItems.slice(k);
+    const beforeMonths = new Set(beforeItems.map((x) => x.statementMonth).filter(Boolean));
+    const afterMonths = new Set(afterItems.map((x) => x.statementMonth).filter(Boolean));
+    if (beforeMonths.size < minBefore || afterMonths.size < minAfter) continue;
+
+    const beforeAmts = beforeItems.map((x) => x.amountPaise);
+    const afterAmts = afterItems.map((x) => x.amountPaise);
     const m1 = medianBigInt(beforeAmts);
     const m2 = medianBigInt(afterAmts);
     if (m1 <= 0n || m2 <= 0n) continue;
@@ -432,7 +438,7 @@ function extractCreditCardIdentity(rawDescription, cleanMerchant = '', bankAccou
     last4 = maskedMatch[1];
   } else {
     const contextMatch =
-      /(?:CREDIT\s*CARD|CARD|CC|AUTO[\s-]*DEBIT)\s*(?:NO\.?|NUMBER|ENDING|#|:|-|\s){0,4}(\d{4})(?!\d)/i.exec(text);
+      /(?:CREDIT\s*CARD|CARD|CC|AUTO[\s-]*DEBIT)\s*(?:BILL|PAY|PAYMENT|PMT|NO\.?|NUMBER|ENDING|#|:|-|\s){0,12}(\d{4})(?!\d)/i.exec(text);
     if (contextMatch) {
       last4 = contextMatch[1];
     } else {
@@ -920,18 +926,64 @@ async function classifyStatementForUser(userId, statementId) {
     }
 
     // 2d: Refunds & Reversals (link to original debit when found)
-    const claimedOriginalDebits = new Set();
-    const allDebitsChronDesc = [...passedRows]
-      .filter((d) => d.direction === 'debit' && d.suggestedType !== 'self_transfer')
-      .sort((a, b) => (a.txnDate > b.txnDate ? -1 : a.txnDate < b.txnDate ? 1 : b.rowIndex - a.rowIndex));
+    // Isolate claim tracking per refund statement so duplicate/overlapping statements
+    // cannot steal original debits from another statement, and always prefer same-statement
+    // debits before falling back to other statements (prioritizing posted & non-duplicate debits).
+    const claimedOriginalDebitsByStmt = new Map();
+    const getClaimedDebitsForStmt = (stmtId) => {
+      if (!claimedOriginalDebitsByStmt.has(stmtId)) {
+        claimedOriginalDebitsByStmt.set(stmtId, new Set());
+      }
+      return claimedOriginalDebitsByStmt.get(stmtId);
+    };
+
+    const eligibleDebits = passedRows.filter(
+      (d) =>
+        d.direction === 'debit' &&
+        d.suggestedType !== 'self_transfer' &&
+        d.suggestedType !== 'cc_bill_payment' &&
+        d.suggestedType !== 'investment'
+    );
+
+    const sameStmtDebitsByStmt = new Map();
+    for (const d of eligibleDebits) {
+      if (!sameStmtDebitsByStmt.has(d.statementFileId)) {
+        sameStmtDebitsByStmt.set(d.statementFileId, []);
+      }
+      sameStmtDebitsByStmt.get(d.statementFileId).push(d);
+    }
+    for (const list of sameStmtDebitsByStmt.values()) {
+      list.sort((a, b) => (a.txnDate > b.txnDate ? -1 : a.txnDate < b.txnDate ? 1 : a.rowIndex - b.rowIndex));
+    }
+
+    const crossStmtDebitsSorted = [...eligibleDebits].sort((a, b) => {
+      const aPosted = a.postedSegregationId !== null ? 1 : 0;
+      const bPosted = b.postedSegregationId !== null ? 1 : 0;
+      if (aPosted !== bPosted) return bPosted - aPosted;
+      const aNonDup = a.duplicateStatus !== 'exact_statement_duplicate' ? 1 : 0;
+      const bNonDup = b.duplicateStatus !== 'exact_statement_duplicate' ? 1 : 0;
+      if (aNonDup !== bNonDup) return bNonDup - aNonDup;
+      return a.txnDate > b.txnDate ? -1 : a.txnDate < b.txnDate ? 1 : a.rowIndex - b.rowIndex;
+    });
+
+    const findEligibleRefundDebit = (cr, predicate) => {
+      const claimed = getClaimedDebitsForStmt(cr.statementFileId);
+      const sameStmtList = sameStmtDebitsByStmt.get(cr.statementFileId) || [];
+      const sameMatch = sameStmtList.find((dr) => !claimed.has(dr.id) && predicate(dr));
+      if (sameMatch) return sameMatch;
+      return crossStmtDebitsSorted.find(
+        (dr) => dr.statementFileId !== cr.statementFileId && !claimed.has(dr.id) && predicate(dr)
+      );
+    };
 
     for (const cr of undecidedPassed()) {
       if (cr.direction !== 'credit') continue;
       const hasRefundKeyword = SPECIAL_FLOW_PATTERNS.refundRegex.test(cr.rawDescription);
 
       // Search prior debit by same normalized counterparty (word-order independent, within refundMaxLookbackDays)
-      const matchedDebit = allDebitsChronDesc.find((dr) => {
-        if (claimedOriginalDebits.has(dr.id)) return false;
+      // Prefer purchase with amount >= refund; if keyword indicates refund and only a smaller purchase exists,
+      // link to it and flag the excess for review (refund is capped at original purchase amount).
+      let matchedDebit = findEligibleRefundDebit(cr, (dr) => {
         if (dr.txnDate > cr.txnDate) return false;
         const days = calendarDayDiff(cr.txnDate, dr.txnDate);
         if (days > CLASSIFICATION_THRESHOLDS.transferAndRefund.refundMaxLookbackDays) return false;
@@ -942,8 +994,21 @@ async function classifyStatementForUser(userId, statementId) {
         return cr.amountPaise === dr.amountPaise;
       });
 
+      let excessOverPurchase = false;
+      if (!matchedDebit && hasRefundKeyword) {
+        matchedDebit = findEligibleRefundDebit(cr, (dr) => {
+          if (dr.txnDate > cr.txnDate) return false;
+          const days = calendarDayDiff(cr.txnDate, dr.txnDate);
+          if (days > CLASSIFICATION_THRESHOLDS.transferAndRefund.refundMaxLookbackDays) return false;
+          return dr.counterpartyMatchKey === cr.counterpartyMatchKey && cr.amountPaise > dr.amountPaise;
+        });
+        if (matchedDebit) {
+          excessOverPurchase = true;
+        }
+      }
+
       if (hasRefundKeyword || matchedDebit) {
-        if (matchedDebit) claimedOriginalDebits.add(matchedDebit.id);
+        if (matchedDebit) getClaimedDebitsForStmt(cr.statementFileId).add(matchedDebit.id);
         cr.suggestedType = 'refund';
         cr.suggestedFlowType = 'refund';
         cr.suggestedFlowNature = 'neutral';
@@ -954,11 +1019,15 @@ async function classifyStatementForUser(userId, statementId) {
           : CLASSIFICATION_THRESHOLDS.confidence.refundKeywordOnly;
         cr.refundOfExtractedRowId = matchedDebit ? matchedDebit.id : null;
         cr.classificationReason = matchedDebit
-          ? clampReason(
-              `Refund linked to debit on ${matchedDebit.txnDate} (₹${paiseToDecimalString(matchedDebit.amountPaise)})`
-            )
+          ? excessOverPurchase
+            ? clampReason(
+                `Refund (₹${paiseToDecimalString(cr.amountPaise)}) exceeds debit on ${matchedDebit.txnDate} (₹${paiseToDecimalString(matchedDebit.amountPaise)}); capped at purchase, excess requires review`
+              )
+            : clampReason(
+                `Refund linked to debit on ${matchedDebit.txnDate} (₹${paiseToDecimalString(matchedDebit.amountPaise)})`
+              )
           : 'Refund / reversal detected (neutral flow, excluded from income)';
-        cr.needsReview = false;
+        cr.needsReview = excessOverPurchase || cr.duplicateStatus === 'potential_manual_duplicate';
         cr.recurringSeriesId = null;
         cr.decidedByEarlyPass = true;
       }
@@ -1014,10 +1083,69 @@ async function classifyStatementForUser(userId, statementId) {
     const fiCfg = CLASSIFICATION_THRESHOLDS.fixedIncome;
     const feCfg = CLASSIFICATION_THRESHOLDS.fixedExpense;
 
-    for (const [acctKey, acctRows] of rowsByAccount.entries()) {
+    for (const [acctKey, rawAcctRows] of rowsByAccount.entries()) {
       const realBankAccountId = acctKey === ZERO_UUID ? null : acctKey;
       const coveredMonths = Array.from(monthsByAccount.get(acctKey) || []).sort();
       const coveredMonthsCount = coveredMonths.length;
+
+      // Deduplicate overlapping statements for the same bank account so uploading
+      // both a combined CSV and monthly PDFs never double-counts occurrences in Pass 3.
+      const rowsByStmt = new Map();
+      for (const r of rawAcctRows) {
+        if (!rowsByStmt.has(r.statementFileId)) rowsByStmt.set(r.statementFileId, []);
+        rowsByStmt.get(r.statementFileId).push(r);
+      }
+      const dedupSlotMap = new Map();
+      const priorityScore = (r) =>
+        (r.statementFileId === validStmtId ? 100 : 0) +
+        (r.postedSegregationId !== null ? 10 : 0) +
+        (r.duplicateStatus !== 'exact_statement_duplicate' ? 1 : 0);
+
+      for (const sRows of rowsByStmt.values()) {
+        sRows.sort((a, b) =>
+          a.txnDate < b.txnDate ? -1 : a.txnDate > b.txnDate ? 1 : a.rowIndex - b.rowIndex
+        );
+        const occCounter = new Map();
+        for (const r of sRows) {
+          const baseKey = `${r.txnDate}|${r.direction}|${r.amountPaise}|${r.counterpartyMatchKey}`;
+          const occ = (occCounter.get(baseKey) || 0) + 1;
+          occCounter.set(baseKey, occ);
+          const slotKey = `${baseKey}|${occ}`;
+          if (!dedupSlotMap.has(slotKey)) {
+            dedupSlotMap.set(slotKey, []);
+          }
+          dedupSlotMap.get(slotKey).push(r);
+        }
+      }
+
+      const acctRows = [];
+      const aliasesByRepId = new Map();
+      for (const slotRows of dedupSlotMap.values()) {
+        slotRows.sort((a, b) => priorityScore(b) - priorityScore(a));
+        const rep = slotRows[0];
+        acctRows.push(rep);
+        if (slotRows.length > 1) {
+          aliasesByRepId.set(rep.id, slotRows.slice(1));
+        }
+      }
+
+      const propagateSeriesDecision = (rep) => {
+        const aliases = aliasesByRepId.get(rep.id);
+        if (!aliases) return;
+        for (const al of aliases) {
+          if (al.isUserEdited || al.decidedByEarlyPass) continue;
+          al.recurringSeriesId = rep.recurringSeriesId;
+          al.suggestedType = rep.suggestedType;
+          al.suggestedFlowType = rep.suggestedFlowType;
+          al.suggestedFlowNature = rep.suggestedFlowNature;
+          al.suggestedCategory = rep.suggestedCategory;
+          al.classificationSource = rep.classificationSource;
+          al.classificationConfidence = rep.classificationConfidence;
+          al.classificationReason = rep.classificationReason;
+          al.needsReview = al.duplicateStatus === 'potential_manual_duplicate' ? true : rep.needsReview;
+          al.decidedByEarlyPass = true;
+        }
+      };
 
       // Compute monthly largest credit metrics (among non-neutral credits)
       const creditsPerMonth = new Map();
@@ -1110,6 +1238,7 @@ async function classifyStatementForUser(userId, statementId) {
           ex.needsReview = ex.duplicateStatus === 'potential_manual_duplicate';
           ex.recurringSeriesId = null;
           ex.decidedByEarlyPass = true;
+          propagateSeriesDecision(ex);
         }
 
         if (isUserRejected) {
@@ -1337,6 +1466,7 @@ async function classifyStatementForUser(userId, statementId) {
             r.needsReview = true;
           }
           r.decidedByEarlyPass = true;
+          propagateSeriesDecision(r);
         }
       }
 
@@ -1530,6 +1660,7 @@ async function classifyStatementForUser(userId, statementId) {
           }
           r.needsReview = r.duplicateStatus === 'potential_manual_duplicate';
           r.decidedByEarlyPass = true;
+          propagateSeriesDecision(r);
         }
       }
     }
@@ -1558,8 +1689,8 @@ async function classifyStatementForUser(userId, statementId) {
           r.suggestedCategory = 'General';
           r.classificationSource = 'regex_rule';
           r.classificationConfidence = CLASSIFICATION_THRESHOLDS.confidence.regexRule;
-          r.classificationReason = 'Friend repayment / P2P credit — excluded from fixed income';
-          r.needsReview = r.duplicateStatus === 'potential_manual_duplicate';
+          r.classificationReason = 'Friend repayment / P2P credit — excluded from fixed income; verify';
+          r.needsReview = true;
           r.recurringSeriesId = null;
           continue;
         }
@@ -1624,6 +1755,17 @@ async function classifyStatementForUser(userId, statementId) {
         r.needsReview = true;
       }
       r.recurringSeriesId = null;
+    }
+
+    // Sync linked refund category from matched original debit (after Pass 4 assigned categories)
+    const rowById = new Map(workingRows.map((wr) => [wr.id, wr]));
+    for (const r of workingRows) {
+      if (r.suggestedType === 'refund' && r.refundOfExtractedRowId) {
+        const orig = rowById.get(r.refundOfExtractedRowId);
+        if (orig && orig.suggestedCategory && orig.suggestedCategory !== 'Uncategorised') {
+          r.suggestedCategory = orig.suggestedCategory;
+        }
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -1793,10 +1935,36 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
       );
     }
 
+    if (payload.isSkipped === true) {
+      await client.query(
+        `UPDATE extracted_rows
+         SET is_skipped = TRUE,
+             skipped_at = NOW(),
+             is_included = FALSE,
+             needs_review = TRUE,
+             updated_at = NOW()
+         WHERE id = $1 AND statement_file_id = $2 AND user_id = $3;`,
+        [validRowId, validStmtId, userId]
+      );
+      await client.query('COMMIT');
+      const { getStatementPreviewForUser } = require('./statementExtraction.service');
+      const preview = await getStatementPreviewForUser(userId, validStmtId);
+      return { preview, updatedSimilarCount: 0, savedRule: null };
+    }
+
+    const effectiveSuggestedType =
+      payload.suggestedType || payload.suggestedFlowType ? payload.suggestedType : row.suggested_type;
+    const effectiveFlowType =
+      payload.suggestedType || payload.suggestedFlowType ? payload.suggestedFlowType : row.suggested_flow_type;
+    const effectiveFlowNature =
+      payload.suggestedType || payload.suggestedFlowType || payload.suggestedFlowNature
+        ? payload.suggestedFlowNature
+        : row.suggested_flow_nature;
+
     const nextFlow = resolveFlowTuple({
-      suggestedType: payload.suggestedType,
-      flowType: payload.suggestedFlowType,
-      flowNature: payload.suggestedFlowNature,
+      suggestedType: effectiveSuggestedType,
+      flowType: effectiveFlowType,
+      flowNature: effectiveFlowNature,
       direction: row.direction,
     });
 
@@ -1812,10 +1980,31 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
       nextCategory = 'Cash Withdrawal';
     }
 
+    const unskippingOnly =
+      payload.isSkipped === false &&
+      !payload.confirmRow &&
+      !payload.suggestedType &&
+      !payload.suggestedFlowType &&
+      !payload.suggestedCategory;
+
     const nextIncluded =
-      typeof payload.isIncluded === 'boolean' ? payload.isIncluded : Boolean(row.is_included);
+      typeof payload.isIncluded === 'boolean'
+        ? payload.isIncluded
+        : payload.isSkipped === false
+        ? row.duplicate_status !== 'exact_statement_duplicate'
+        : Boolean(row.is_included);
     const nextNeedsReview =
-      typeof payload.needsReview === 'boolean' ? payload.needsReview : false;
+      typeof payload.needsReview === 'boolean'
+        ? payload.needsReview
+        : unskippingOnly
+        ? Boolean(row.needs_review)
+        : false;
+    const nextIsUserEdited = unskippingOnly ? Boolean(row.is_user_edited) : true;
+    const nextReason = unskippingOnly
+      ? row.classification_reason
+      : payload.confirmRow && !payload.suggestedType && !payload.suggestedCategory
+      ? 'Confirmed by user during review'
+      : 'Edited by user during review';
 
     const { normalizedCounterparty } = extractAndNormalizeCounterparty(
       row.raw_description,
@@ -1841,10 +2030,12 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
            suggested_flow_type = $5,
            suggested_flow_nature = $6,
            suggested_category = $7,
-           classification_source = 'user_edited',
-           classification_confidence = 1.000,
-           classification_reason = 'Edited by user during review',
-           is_user_edited = TRUE,
+           classification_source = CASE WHEN $11 THEN 'user_edited' ELSE classification_source END,
+           classification_confidence = CASE WHEN $11 THEN 1.000 ELSE classification_confidence END,
+           classification_reason = $12,
+           is_user_edited = $11,
+           is_skipped = FALSE,
+           skipped_at = NULL,
            is_included = $8,
            needs_review = $9,
            normalized_counterparty = COALESCE(normalized_counterparty, $10),
@@ -1861,6 +2052,8 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
         nextIncluded,
         nextNeedsReview,
         effectiveCounterparty,
+        nextIsUserEdited,
+        nextReason,
       ]
     );
 
@@ -2277,7 +2470,7 @@ async function toggleCreditCardStatementsUploadedForUser(
     ) {
       throw new StatementClassificationError(
         'STATEMENT_ALREADY_CONFIRMED',
-        'Cannot reclassify a statement whose transactions have already been posted.',
+        'Undo the import to change this, then post again.',
         409
       );
     }

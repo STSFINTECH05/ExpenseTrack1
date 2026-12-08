@@ -32,6 +32,13 @@ const {
   respondToRecurringSeriesForUser,
   toggleCreditCardStatementsUploadedForUser,
 } = require('../services/statementClassification.service');
+const {
+  StatementPostingError,
+  getPostingPreviewForUser,
+  postStatementToLedgerForUser,
+  getUndoPreviewForUser,
+  undoStatementImportForUser,
+} = require('../services/statementPosting.service');
 
 function handleRouteError(res, err) {
   if (
@@ -39,7 +46,8 @@ function handleRouteError(res, err) {
     err instanceof StatementValidationError ||
     err instanceof StatementStorageError ||
     err instanceof StatementExtractionServiceError ||
-    err instanceof StatementClassificationError
+    err instanceof StatementClassificationError ||
+    err instanceof StatementPostingError
   ) {
     return res.status(err.status || 400).json({
       success: false,
@@ -104,11 +112,12 @@ function createBankAccountsRouter() {
   return router;
 }
 
-function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
+function createStatementsRouter({ uploadMaxPerWindow = 40, actionMaxPerWindow = 200 } = {}) {
   const router = express.Router();
   router.use(authenticate);
 
   const uploadLimiter = createUploadRateLimiter(uploadMaxPerWindow);
+  const actionLimiter = createUploadRateLimiter(actionMaxPerWindow);
 
   const upload = multer({
     storage: multer.memoryStorage(),
@@ -231,7 +240,7 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
   });
 
   // POST /api/statements/:id/extract (Phase 3A - Local deterministic extraction only, read-only preview)
-  router.post('/:id/extract', uploadLimiter, async (req, res) => {
+  router.post('/:id/extract', actionLimiter, async (req, res) => {
     try {
       const password = req.body ? req.body.password : undefined;
       const result = await extractStatementForUser(req.user.id, req.params.id, { password });
@@ -261,7 +270,7 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
   });
 
   // POST /api/statements/:id/classify (Phase 4A - Deterministic local classification, NO segregation write)
-  router.post('/:id/classify', uploadLimiter, async (req, res) => {
+  router.post('/:id/classify', actionLimiter, async (req, res) => {
     try {
       const preview = await classifyStatementForUser(req.user.id, req.params.id);
       return res.status(200).json({
@@ -277,7 +286,7 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
   });
 
   // PATCH /api/statements/:id/rows/:rowId (Phase 4A - Inline edit + confirmed Apply-to-similar rule)
-  router.patch('/:id/rows/:rowId', uploadLimiter, async (req, res) => {
+  router.patch('/:id/rows/:rowId', actionLimiter, async (req, res) => {
     try {
       const result = await updateExtractedRowClassificationForUser(
         req.user.id,
@@ -299,7 +308,7 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
   });
 
   // PATCH /api/statements/:id/credit-cards/:cardKey (Phase 4A - Per-card CC statement uploaded toggle)
-  router.patch('/:id/credit-cards/:cardKey', uploadLimiter, async (req, res) => {
+  router.patch('/:id/credit-cards/:cardKey', actionLimiter, async (req, res) => {
     try {
       const result = await toggleCreditCardStatementsUploadedForUser(
         req.user.id,
@@ -321,7 +330,7 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
   });
 
   // POST /api/statements/recurring-series/:seriesId/confirm
-  router.post('/recurring-series/:seriesId/confirm', uploadLimiter, async (req, res) => {
+  router.post('/recurring-series/:seriesId/confirm', actionLimiter, async (req, res) => {
     try {
       const result = await respondToRecurringSeriesForUser(req.user.id, req.params.seriesId, 'confirm');
       return res.status(200).json({
@@ -336,7 +345,7 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
   });
 
   // POST /api/statements/recurring-series/:seriesId/reject
-  router.post('/recurring-series/:seriesId/reject', uploadLimiter, async (req, res) => {
+  router.post('/recurring-series/:seriesId/reject', actionLimiter, async (req, res) => {
     try {
       const result = await respondToRecurringSeriesForUser(req.user.id, req.params.seriesId, 'reject');
       return res.status(200).json({
@@ -344,6 +353,71 @@ function createStatementsRouter({ uploadMaxPerWindow = 40 } = {}) {
         ledgerPosted: false,
         message: 'Recurring series rejected.',
         ...result,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // GET /api/statements/:id/post-preview (Phase 4B - Read-only dry-run monthly preview)
+  router.get('/:id/post-preview', async (req, res) => {
+    try {
+      const preview = await getPostingPreviewForUser(req.user.id, req.params.id);
+      return res.status(200).json({
+        success: true,
+        data: preview,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // POST /api/statements/:id/post (Phase 4B - Atomic all-or-nothing posting to segregation)
+  router.post('/:id/post', actionLimiter, async (req, res) => {
+    try {
+      const result = await postStatementToLedgerForUser(req.user.id, req.params.id);
+      return res.status(200).json({
+        success: true,
+        ledgerPosted: true,
+        message: result.alreadyPosted
+          ? 'Statement already posted (0 new rows added).'
+          : result.rowsPosted === 0
+          ? `0 new rows posted (${result.rowsSkippedDuplicate} duplicate row(s) skipped).`
+          : `Posted - ${result.rowsPosted} row(s) added to ledger.`,
+        data: result,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // GET /api/statements/:id/undo-preview (Phase 4B - Impact preview before Undo)
+  router.get('/:id/undo-preview', async (req, res) => {
+    try {
+      const preview = await getUndoPreviewForUser(req.user.id, req.params.id, {
+        importJobId: req.query?.importJobId || null,
+      });
+      return res.status(200).json({
+        success: true,
+        data: preview,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // POST /api/statements/:id/undo (Phase 4B - Confirmed atomic undo by import_job_id)
+  router.post('/:id/undo', actionLimiter, async (req, res) => {
+    try {
+      const result = await undoStatementImportForUser(req.user.id, req.params.id, {
+        confirm: req.body?.confirm === true,
+        importJobId: req.body?.importJobId || null,
+      });
+      return res.status(200).json({
+        success: true,
+        ledgerPosted: false,
+        message: `Undid import: removed ${result.rowsRemoved} row(s).`,
+        data: result,
       });
     } catch (err) {
       return handleRouteError(res, err);
