@@ -266,7 +266,27 @@ function runTestA_SyntheticPayeeExtraction() {
   assert.strictEqual(vyaparPvtLtd.counterpartyDisplay, 'Vyapar Trdg Pvt Ltd');
   assert.strictEqual(vyaparCo.counterpartyKey, vyaparPvtLtd.counterpartyKey);
 
-  console.log(`Test (a) PASSED: ${cases.length}/${cases.length} synthetic formats + key invariants verified.`);
+  // Geographic qualifier INDIA dropped in match key (2+ distinctive tokens) while preserved in display
+  const nexoraBase = extractAndNormalizeCounterparty('BY TRANSFER-NEFT*UTIB0000102*NEXORA SYSTEMS P LTD*SAL JAN25', null, 'NEFT');
+  const nexoraIndia = extractAndNormalizeCounterparty('BY TRANSFER-NEFT*ICIC0000909*NEXORA SYSTEMS INDIA P LTD*APR25 SALARY', null, 'NEFT');
+  assert.strictEqual(nexoraIndia.counterpartyDisplay, 'Nexora Systems India P Ltd');
+  assert.strictEqual(nexoraBase.counterpartyKey, nexoraIndia.counterpartyKey);
+
+  // Known acronym merchants keep upper case in display name (DMART, ICCL, TNPDCL, HP, LIC, IRCTC)
+  const acronymChecks = [
+    ['POS 4111XXXXXXXX1111 DMART READY BANGALORE', 'DMART Ready'],
+    ['ACH/NACH-DR-ICCL GROWW SIP/881122', 'ICCL Groww SIP'],
+    ['BILLPAY-TNPDCL ELECTRICITY BILL CONS 0912345', 'TNPDCL Electricity Bill'],
+    ['POS 5129XXXXXXXX8841 HP PETROL PUMP MUMBAI', 'HP Petrol Pump'],
+    ['NACH DR-LIC OF INDIA PREMIUM-POL 991122', 'LIC Of India Premium'],
+    ['UPI/DR/412345678999/IRCTC RAIL/irctc@paytm/Ticket', 'IRCTC Rail'],
+  ];
+  for (const [rawDesc, expectedDisp] of acronymChecks) {
+    const info = extractAndNormalizeCounterparty(rawDesc, null, detectChannel(rawDesc));
+    assert.strictEqual(info.counterpartyDisplay, expectedDisp, `Acronym display mismatch for "${rawDesc}"`);
+  }
+
+  console.log(`Test (a) PASSED: ${cases.length}/${cases.length} synthetic formats + key & acronym invariants verified.`);
 }
 
 function runTestB_BlindHeldout() {
@@ -523,6 +543,30 @@ async function runTestC_RulesAndDictionaryIntegration(pyBaseUrl, baseUrl, create
   assert.strictEqual(bulkRes.status, 200);
   const postGroupRules = (await userA.req('/api/statements/rules')).body.count;
   assert.strictEqual(postGroupRules, preGroupRules, 'Group bulk edit without Remember checkbox must not create a rule');
+
+  // Reclassify on pre-012 rows (NULL payee keys) backfills payee keys & preserves hand-edited rows
+  const handRow = findByRef(p1, 'REF104');
+  const autoRow = findByRef(p1, 'REF101');
+  await pool.query(
+    `UPDATE extracted_rows
+        SET counterparty_display = NULL,
+            counterparty_key = NULL,
+            vpa_handle = NULL
+      WHERE statement_file_id = $1 AND user_id = $2;`,
+    [stmt1Id, userAId]
+  );
+  const reclsRes = await userA.req(`/api/statements/${stmt1Id}/classify`, { method: 'POST', body: {} });
+  assert.strictEqual(reclsRes.status, 200);
+  const p1AfterRecls = reclsRes.body.preview;
+  const handAfter = findByRef(p1AfterRecls, 'REF104');
+  const autoAfter = findByRef(p1AfterRecls, 'REF101');
+  assert.ok(handAfter.counterpartyKey, 'Reclassify must backfill counterparty_key on hand-edited row');
+  assert.ok(handAfter.counterpartyDisplay, 'Reclassify must backfill counterparty_display on hand-edited row');
+  assert.strictEqual(handAfter.suggestedCategory, 'Food & Dining', 'Reclassify must NOT change hand-edited category');
+  assert.strictEqual(handAfter.suggestedType, 'additional_expense', 'Reclassify must NOT change hand-edited type');
+  assert.strictEqual(handAfter.isUserEdited, true, 'Reclassify must preserve is_user_edited = true');
+  assert.ok(autoAfter.counterpartyKey, 'Reclassify must backfill counterparty_key on non-edited row');
+  assert.strictEqual(autoAfter.isUserEdited, false);
 
   // Verify ZERO segregation rows were written during all of Phase 4C
   const segCountRes = await pool.query(

@@ -14,7 +14,7 @@ const UPPERCASE_ACRONYMS = new Set([
   'UPI', 'ATM', 'EMI', 'LIC', 'SIP', 'HP', 'HDFC', 'ICICI', 'SBI', 'AXIS',
   'KOTAK', 'RBL', 'BSNL', 'BESCOM', 'TNPDCL', 'TNEB', 'MSEDCL', 'BWSSB',
   'DJB', 'IGL', 'MGL', 'UPPCL', 'CESC', 'DHBVN', 'PSPCL', 'AWS', 'GCP',
-  'IRCTC', 'DMART', 'NPCI', 'NSDL', 'CDSL', 'PPFAS', 'IDFC', 'HSBC',
+  'IRCTC', 'DMART', 'ICCL', 'NPCI', 'NSDL', 'CDSL', 'PPFAS', 'IDFC', 'HSBC',
   'CRED', 'HPCL', 'BPCL', 'IOCL', 'KFC', 'BBPS', 'DTH', 'MF', 'NPS',
   'PPF', 'GST', 'IIFL', 'PVR', 'ACT', 'SBI', 'YES', 'SB', 'FD', 'RD', 'OD',
 ]);
@@ -273,7 +273,16 @@ function buildCounterpartyMatchKey(normalizedCounterparty, { isPhonePayee = fals
 
   const allTokens = raw.split(' ').filter(Boolean);
   const withoutCompanySuffix = allTokens.filter((t) => !COMPANY_SUFFIX_WORDS.has(t));
-  const effectiveTokens = withoutCompanySuffix.length > 0 ? withoutCompanySuffix : allTokens;
+  let effectiveTokens = withoutCompanySuffix.length > 0 ? withoutCompanySuffix : allTokens;
+  // Drop geographic qualifier 'INDIA' ONLY for matching when 2+ distinctive tokens remain (and not 'OF INDIA')
+  if (effectiveTokens.length >= 3) {
+    const filteredIndia = effectiveTokens.filter(
+      (t, idx) => !(t === 'INDIA' && effectiveTokens[idx - 1] !== 'OF')
+    );
+    if (filteredIndia.length >= 2) {
+      effectiveTokens = filteredIndia;
+    }
+  }
   const uniqueTokens = Array.from(new Set(effectiveTokens)).sort();
   return uniqueTokens.join(' ').slice(0, 160) || 'UNKNOWN';
 }
