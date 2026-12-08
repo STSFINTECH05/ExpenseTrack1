@@ -453,6 +453,42 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
   }
 
   // -------------------------------------------------------------------------
+  // Check 5: Printed Summary Block & "(N txns)" Cross-Check (when present)
+  // -------------------------------------------------------------------------
+  const rawCross = meta.summary_cross_check && typeof meta.summary_cross_check === 'object'
+    ? meta.summary_cross_check
+    : null;
+  let summaryCrossCheck;
+  if (!rawCross || !rawCross.present) {
+    summaryCrossCheck = {
+      status: 'not_verifiable',
+      reason: 'Statement did not contain a printable summary block or transaction count to cross-check.',
+      mismatches: [],
+    };
+  } else if (rawCross.passed === false || (Array.isArray(rawCross.mismatches) && rawCross.mismatches.length > 0)) {
+    const mismatches = Array.isArray(rawCross.mismatches) ? rawCross.mismatches : ['SUMMARY_MISMATCH'];
+    summaryCrossCheck = {
+      status: 'failed',
+      reason: `Printed summary / transaction count cross-check failed: ${mismatches.join('; ')}`,
+      mismatches,
+      expectedDebitTxns: rawCross.expected_debit_txns ?? null,
+      actualDebitTxns: rawCross.actual_debit_txns ?? null,
+      expectedCreditTxns: rawCross.expected_credit_txns ?? null,
+      actualCreditTxns: rawCross.actual_credit_txns ?? null,
+    };
+  } else {
+    summaryCrossCheck = {
+      status: 'passed',
+      reason: 'Extracted opening/closing balances, totals, and transaction counts match printed summary block.',
+      mismatches: [],
+      expectedDebitTxns: rawCross.expected_debit_txns ?? null,
+      actualDebitTxns: rawCross.actual_debit_txns ?? null,
+      expectedCreditTxns: rawCross.expected_credit_txns ?? null,
+      actualCreditTxns: rawCross.actual_credit_txns ?? null,
+    };
+  }
+
+  // -------------------------------------------------------------------------
   // Aggregate Honest Statement Reconciliation Verdict
   // -------------------------------------------------------------------------
   const checkStatuses = [
@@ -460,6 +496,7 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
     periodCheck.status,
     runningBalanceCheck.status,
     openingClosingCheck.status,
+    summaryCrossCheck.status,
   ];
 
   let reconciliationStatus;
@@ -505,6 +542,7 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
         period_coverage: periodCheck,
         running_balance_continuity: runningBalanceCheck,
         opening_closing_reconciliation: openingClosingCheck,
+        summary_cross_check: summaryCrossCheck,
       },
       totals: {
         totalCredits: paiseToDecimalString(totalCreditsPaise),
