@@ -604,6 +604,23 @@ async function runTests() {
     await assertLedgerMatchesOracle(userB.id, { ccSwitchOn: false });
     console.log('  ✔ 11 monthly PDFs (incl. locked June Test@1234) produced identical 248 rows & monthly totals.');
 
+    // Direct PDF-vs-CSV witness check (5a): upload blank & 1.23457E+15 ref CSV against User B's PDF-posted rows
+    const { stmtId: sciVsPdfStmtId } = await uploadAndExtractFile(clientB, {
+      bankAccountId: acctB.id,
+      filenameOverride: 'SampleBank_5566_2026_blank_and_sci_ref_vs_pdf.csv',
+      bufferOverride: Buffer.from(modifiedLines.join('\n'), 'utf8'),
+    });
+    await clientB.req(`/api/statements/${sciVsPdfStmtId}/classify`, { method: 'POST', body: {} });
+    const sciVsPdfPrev = (await clientB.req(`/api/statements/${sciVsPdfStmtId}/post-preview`)).body.data;
+    assert.strictEqual(sciVsPdfPrev.rowsToPostCount, 0, 'Blank & 1.23457E+15 ref CSV must dedupe 100% against PDF rows');
+    assert.strictEqual(sciVsPdfPrev.duplicatesWillSkipCount, 248);
+    const sciVsPdfPost = await clientB.req(`/api/statements/${sciVsPdfStmtId}/post`, { method: 'POST', body: {} });
+    assert.strictEqual(sciVsPdfPost.status, 200);
+    assert.strictEqual(sciVsPdfPost.body.data.rowsPosted, 0);
+    const segCountBAfterSci = await pool.query('SELECT COUNT(*)::int AS c FROM segregation WHERE user_id = $1;', [userB.id]);
+    assert.strictEqual(segCountBAfterSci.rows[0].c, 248, 'Segregation count for User B must remain 248');
+    console.log('  ✔ Blank & 1.23457E+15 ref CSV deduped 100% against PDF-only posted rows (0 rows added).');
+
     // -----------------------------------------------------------------------
     // TEST (e-extra): Negative category (not clamped at 0) & Excess refund capped at original purchase
     // -----------------------------------------------------------------------
