@@ -31,6 +31,8 @@ const {
   updateExtractedRowClassificationForUser,
   respondToRecurringSeriesForUser,
   toggleCreditCardStatementsUploadedForUser,
+  listUserCategoryRules,
+  deleteUserCategoryRule,
 } = require('../services/statementClassification.service');
 const {
   StatementPostingError,
@@ -417,6 +419,35 @@ function createStatementsRouter({ uploadMaxPerWindow = 40, actionMaxPerWindow = 
         success: true,
         ledgerPosted: false,
         message: `Undid import: removed ${result.rowsRemoved} row(s).`,
+        data: result,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // GET /api/statements/rules (Phase 4C - List saved user category rules)
+  router.get('/rules', async (req, res) => {
+    try {
+      const rules = await listUserCategoryRules(req.user.id);
+      return res.status(200).json({
+        success: true,
+        count: rules.length,
+        data: rules,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // DELETE /api/statements/rules/:ruleId (Phase 4C - Delete rule & revert rule-only rows to Uncategorised)
+  router.delete('/rules/:ruleId', actionLimiter, async (req, res) => {
+    try {
+      const result = await deleteUserCategoryRule(req.user.id, req.params.ruleId);
+      return res.status(200).json({
+        success: true,
+        ledgerPosted: false,
+        message: `Rule deleted (${result.revertedRowCount} row(s) returned to Uncategorised).`,
         data: result,
       });
     } catch (err) {

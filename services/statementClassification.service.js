@@ -24,6 +24,7 @@ const {
   extractBankReference,
   extractAndNormalizeCounterparty,
   buildCounterpartyMatchKey,
+  formatCounterpartyTitleCase,
 } = require('./descriptionNormalizer.service');
 const { paiseToDecimalString } = require('./statementAccuracyGate.service');
 
@@ -267,7 +268,9 @@ function matchUserCategoryRule(row, categoryRules) {
   if (!categoryRules || categoryRules.length === 0) return null;
   const norm = String(row.normalizedCounterparty || '').toLowerCase();
   const clean = String(row.cleanMerchant || '').toLowerCase();
-  const raw = String(row.rawDescription || '').toLowerCase();
+  const raw = String(row.rawDescription || '').replace(/@[A-Za-z0-9.]+/g, '').toLowerCase();
+  const cpKey = String(row.counterpartyKey || buildCounterpartyMatchKey(row.normalizedCounterparty || '')).toUpperCase();
+  const vpaHandle = row.vpaHandle ? String(row.vpaHandle).toLowerCase() : '';
 
   for (const rule of categoryRules) {
     if (!rule.is_active) continue;
@@ -277,12 +280,18 @@ function matchUserCategoryRule(row, categoryRules) {
     const pv = String(rule.pattern_value || '').trim();
     if (!pv) continue;
     const pvLower = pv.toLowerCase();
+    const pvUpper = pv.toUpperCase();
 
     let matched = false;
-    if (rule.pattern_type === 'exact_merchant') {
+    if (rule.pattern_type === 'counterparty_key') {
+      matched = cpKey === pvUpper;
+    } else if (rule.pattern_type === 'vpa_handle') {
+      matched = Boolean(vpaHandle) && vpaHandle === pvLower;
+    } else if (rule.pattern_type === 'exact_merchant') {
       matched =
         norm === pvLower ||
         clean === pvLower ||
+        cpKey === buildCounterpartyMatchKey(pvLower) ||
         buildCounterpartyMatchKey(norm) === buildCounterpartyMatchKey(pvLower);
     } else if (rule.pattern_type === 'token_contains') {
       matched = norm.includes(pvLower) || clean.includes(pvLower) || raw.includes(pvLower);
@@ -358,18 +367,25 @@ function isFriendRepaymentCredit(row) {
   return false;
 }
 
+function stripVpaDomainsFromText(text) {
+  return String(text || '').replace(/@[A-Za-z0-9.]+/g, '');
+}
+
 function matchMerchantDictionaryAndRegex(row) {
-  const combined = `${row.normalizedCounterparty || ''} | ${row.cleanMerchant || ''} | ${row.rawDescription || ''}`;
+  const rawNoDomain = stripVpaDomainsFromText(row.rawDescription);
+  const combined = `${row.normalizedCounterparty || ''} | ${row.cleanMerchant || ''} | ${rawNoDomain}`;
+  const vpaLocal = row.vpaLocal ? String(row.vpaLocal).toLowerCase() : '';
 
   for (const entry of MERCHANT_DICTIONARY) {
     if (entry.direction !== 'both' && row.direction && entry.direction !== row.direction) {
       continue;
     }
-    if (entry.pattern.test(combined)) {
-      const isExactDict = typeof entry.pattern.source === 'string';
+    const nameMatched = entry.pattern.test(combined);
+    const vpaLocalMatched = Boolean(vpaLocal && entry.vpaLocalRegex && entry.vpaLocalRegex.test(vpaLocal));
+    if (nameMatched || vpaLocalMatched) {
       return {
         category: entry.category,
-        source: isExactDict && entry.category !== 'General' ? 'merchant_dictionary' : 'regex_rule',
+        source: entry.source || (entry.category !== 'General' ? 'merchant_dictionary' : 'regex_rule'),
         confidence:
           entry.category !== 'General'
             ? CLASSIFICATION_THRESHOLDS.confidence.merchantDictionary
@@ -383,7 +399,7 @@ function matchMerchantDictionaryAndRegex(row) {
 function inferExpenseCategory(row) {
   const dict = matchMerchantDictionaryAndRegex(row);
   if (dict) return dict.category;
-  const combined = `${row.normalizedCounterparty || ''} ${row.rawDescription || ''}`;
+  const combined = `${row.normalizedCounterparty || ''} ${stripVpaDomainsFromText(row.rawDescription)}`;
   if (EXPENSE_KIND_PATTERNS.officeRentRegex.test(combined)) return 'Office Rent';
   if (EXPENSE_KIND_PATTERNS.houseRentRegex.test(combined)) return 'House Rent';
   if (EXPENSE_KIND_PATTERNS.utilityBillRegex.test(combined)) return 'Utilities & Bills';
@@ -634,9 +650,11 @@ async function classifyStatementForUser(userId, statementId) {
        WHERE user_id = $1 AND is_active = TRUE
        ORDER BY
          CASE pattern_type
-           WHEN 'exact_merchant' THEN 1
-           WHEN 'token_contains' THEN 2
-           ELSE 3
+           WHEN 'vpa_handle' THEN 1
+           WHEN 'counterparty_key' THEN 2
+           WHEN 'exact_merchant' THEN 3
+           WHEN 'token_contains' THEN 4
+           ELSE 5
          END ASC,
          hit_count DESC,
          created_at ASC;`,
@@ -682,12 +700,11 @@ async function classifyStatementForUser(userId, statementId) {
     const workingRows = allRowsRes.rows.map((dbRow) => {
       const detectedChannel = detectChannel(dbRow.raw_description);
       const bankReference = extractBankReference(dbRow.raw_description, dbRow.bank_reference);
-      const { normalizedCounterparty } = extractAndNormalizeCounterparty(
+      const cpInfo = extractAndNormalizeCounterparty(
         dbRow.raw_description,
         dbRow.clean_merchant,
         detectedChannel
       );
-      const counterpartyMatchKey = buildCounterpartyMatchKey(normalizedCounterparty);
       return {
         id: dbRow.id,
         statementFileId: dbRow.statement_file_id,
@@ -701,8 +718,15 @@ async function classifyStatementForUser(userId, statementId) {
         cleanMerchant: dbRow.clean_merchant || '',
         bankReference,
         detectedChannel,
-        normalizedCounterparty,
-        counterpartyMatchKey,
+        normalizedCounterparty: cpInfo.normalizedCounterparty,
+        counterpartyDisplay: cpInfo.counterpartyDisplay,
+        counterpartyKey: cpInfo.counterpartyKey,
+        counterpartyMatchKey: cpInfo.counterpartyKey,
+        vpaHandle: cpInfo.vpaHandle,
+        vpaLocal: cpInfo.vpaLocal,
+        isPhonePayee: cpInfo.isPhonePayee,
+        hasNamedPayee: cpInfo.hasNamedPayee,
+        appliedRuleId: dbRow.applied_rule_id || null,
         accuracyStatus: dbRow.accuracy_status || 'passed',
         duplicateStatus: dbRow.duplicate_status || 'unique',
         isIncluded: Boolean(dbRow.is_included),
@@ -778,12 +802,15 @@ async function classifyStatementForUser(userId, statementId) {
         r.classificationSource = 'category_rule';
         r.classificationConfidence = CLASSIFICATION_THRESHOLDS.confidence.categoryRule;
         r.classificationReason = clampReason(
-          `Matched user rule "${matchedRule.pattern_value}" -> ${r.suggestedCategory}`
+          `Matched user rule "${matchedRule.display_label || matchedRule.pattern_value}" -> ${r.suggestedCategory}`
         );
+        r.appliedRuleId = matchedRule.id;
         r.needsReview = r.duplicateStatus === 'potential_manual_duplicate';
         r.recurringSeriesId = null;
         r.refundOfExtractedRowId = null;
         r.decidedByEarlyPass = true;
+      } else {
+        r.appliedRuleId = null;
       }
     }
 
@@ -1413,7 +1440,7 @@ async function classifyStatementForUser(userId, statementId) {
             userId,
             realBankAccountId,
             normMerchant.slice(0, 160),
-            primaryMonthly[0].normalizedCounterparty.slice(0, 160),
+            primaryMonthly[0].counterpartyDisplay.slice(0, 160),
             seriesCategory,
             seriesExpectedAmt,
             Number((fiCfg.amountToleranceRatio * 100).toFixed(2)),
@@ -1605,7 +1632,7 @@ async function classifyStatementForUser(userId, statementId) {
             userId,
             realBankAccountId,
             normMerchant.slice(0, 160),
-            sortedRows[0].normalizedCounterparty.slice(0, 160),
+            sortedRows[0].counterpartyDisplay.slice(0, 160),
             seriesCategory,
             seriesExpectedAmt,
             Number((feCfg.stableAmountToleranceRatio * 100).toFixed(2)),
@@ -1723,7 +1750,15 @@ async function classifyStatementForUser(userId, statementId) {
       }
 
       // Debit fallback
-      if (EXPENSE_KIND_PATTERNS.utilityBillRegex.test(`${r.normalizedCounterparty} ${r.rawDescription}`)) {
+      const rawNoDomainForUtility = stripVpaDomainsFromText(r.rawDescription);
+      const utilityEntry = MERCHANT_DICTIONARY.find((e) => e.category === 'Utilities & Bills');
+      const vpaUtilityMatch = Boolean(
+        r.vpaLocal && utilityEntry && utilityEntry.vpaLocalRegex && utilityEntry.vpaLocalRegex.test(r.vpaLocal)
+      );
+      if (
+        EXPENSE_KIND_PATTERNS.utilityBillRegex.test(`${r.normalizedCounterparty} ${rawNoDomainForUtility}`) ||
+        vpaUtilityMatch
+      ) {
         r.suggestedType = 'bill';
         r.suggestedFlowType = 'bill';
         r.suggestedFlowNature = 'fixed';
@@ -1781,10 +1816,22 @@ async function classifyStatementForUser(userId, statementId) {
           `UPDATE extracted_rows
            SET detected_channel = COALESCE(detected_channel, $3),
                normalized_counterparty = COALESCE(normalized_counterparty, $4),
-               bank_reference = COALESCE(bank_reference, $5),
+               counterparty_display = COALESCE(counterparty_display, $5),
+               counterparty_key = COALESCE(counterparty_key, $6),
+               vpa_handle = COALESCE(vpa_handle, $7),
+               bank_reference = COALESCE(bank_reference, $8),
                updated_at = NOW()
            WHERE id = $1 AND user_id = $2;`,
-          [r.id, userId, r.detectedChannel, r.normalizedCounterparty, r.bankReference]
+          [
+            r.id,
+            userId,
+            r.detectedChannel,
+            r.normalizedCounterparty,
+            r.counterpartyDisplay,
+            r.counterpartyKey,
+            r.vpaHandle,
+            r.bankReference,
+          ]
         );
         continue;
       }
@@ -1793,17 +1840,21 @@ async function classifyStatementForUser(userId, statementId) {
         `UPDATE extracted_rows
          SET detected_channel = $3,
              normalized_counterparty = $4,
-             bank_reference = $5,
-             suggested_type = $6,
-             suggested_flow_type = $7,
-             suggested_flow_nature = $8,
-             suggested_category = $9,
-             classification_source = $10,
-             classification_confidence = $11,
-             classification_reason = $12,
-             recurring_series_id = $13,
-             needs_review = $14,
-             refund_of_extracted_row_id = $15,
+             counterparty_display = $5,
+             counterparty_key = $6,
+             vpa_handle = $7,
+             bank_reference = $8,
+             suggested_type = $9,
+             suggested_flow_type = $10,
+             suggested_flow_nature = $11,
+             suggested_category = $12,
+             classification_source = $13,
+             classification_confidence = $14,
+             classification_reason = $15,
+             recurring_series_id = $16,
+             needs_review = $17,
+             refund_of_extracted_row_id = $18,
+             applied_rule_id = $19,
              updated_at = NOW()
          WHERE id = $1 AND user_id = $2;`,
         [
@@ -1811,6 +1862,9 @@ async function classifyStatementForUser(userId, statementId) {
           userId,
           r.detectedChannel,
           r.normalizedCounterparty,
+          r.counterpartyDisplay,
+          r.counterpartyKey,
+          r.vpaHandle,
           r.bankReference,
           r.suggestedType,
           r.suggestedFlowType,
@@ -1822,6 +1876,7 @@ async function classifyStatementForUser(userId, statementId) {
           r.recurringSeriesId,
           Boolean(r.needsReview),
           r.refundOfExtractedRowId,
+          r.appliedRuleId || null,
         ]
       );
     }
@@ -2006,12 +2061,15 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
       ? 'Confirmed by user during review'
       : 'Edited by user during review';
 
-    const { normalizedCounterparty } = extractAndNormalizeCounterparty(
+    const cpInfo = extractAndNormalizeCounterparty(
       row.raw_description,
       row.clean_merchant,
       row.detected_channel || detectChannel(row.raw_description)
     );
-    const effectiveCounterparty = row.normalized_counterparty || normalizedCounterparty;
+    const effectiveCounterparty = row.normalized_counterparty || cpInfo.normalizedCounterparty;
+    const effectiveDisplay = row.counterparty_display || cpInfo.counterpartyDisplay;
+    const effectiveKey = row.counterparty_key || cpInfo.counterpartyKey;
+    const effectiveVpaHandle = row.vpa_handle || cpInfo.vpaHandle;
 
     const applyToSimilar = Boolean(payload.applyToSimilar);
     const confirmSaveRule = Boolean(payload.confirmSaveRule);
@@ -2039,6 +2097,10 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
            is_included = $8,
            needs_review = $9,
            normalized_counterparty = COALESCE(normalized_counterparty, $10),
+           counterparty_display = COALESCE(counterparty_display, $13),
+           counterparty_key = COALESCE(counterparty_key, $14),
+           vpa_handle = COALESCE(vpa_handle, $15),
+           applied_rule_id = CASE WHEN $11 THEN NULL ELSE applied_rule_id END,
            updated_at = NOW()
        WHERE id = $1 AND statement_file_id = $2 AND user_id = $3;`,
       [
@@ -2054,42 +2116,109 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
         effectiveCounterparty,
         nextIsUserEdited,
         nextReason,
+        effectiveDisplay,
+        effectiveKey,
+        effectiveVpaHandle,
       ]
     );
 
+    const affectedStmtIds = new Set([validStmtId]);
+
+    // Optional group bulk apply within the same statement (without creating a rule when applyToSimilar is false)
+    if (Array.isArray(payload.applyToRowIds) && payload.applyToRowIds.length > 0 && !applyToSimilar) {
+      const validExtraIds = payload.applyToRowIds
+        .filter((id) => typeof id === 'string' && UUID_REGEX.test(id.trim()) && id.trim() !== validRowId)
+        .map((id) => id.trim());
+      if (validExtraIds.length > 0) {
+        const bulkRes = await client.query(
+          `UPDATE extracted_rows
+           SET suggested_type = $4,
+               suggested_flow_type = $5,
+               suggested_flow_nature = $6,
+               suggested_category = $7,
+               classification_source = 'user_edited',
+               classification_confidence = 1.000,
+               classification_reason = 'Edited as payee group during review',
+               is_user_edited = TRUE,
+               is_skipped = FALSE,
+               skipped_at = NULL,
+               needs_review = FALSE,
+               applied_rule_id = NULL,
+               updated_at = NOW()
+           WHERE user_id = $1
+             AND statement_file_id = $2
+             AND id = ANY($3::uuid[])
+             AND posted_segregation_id IS NULL;`,
+          [
+            userId,
+            validStmtId,
+            validExtraIds,
+            nextFlow.suggestedType,
+            nextFlow.suggestedFlowType,
+            nextFlow.suggestedFlowNature,
+            nextCategory,
+          ]
+        );
+        updatedSimilarCount += bulkRes.rowCount;
+      }
+    }
+
     if (applyToSimilar && confirmSaveRule) {
-      const patternType = ['exact_merchant', 'token_contains', 'regex_safe'].includes(payload.rulePatternType)
-        ? payload.rulePatternType
-        : 'exact_merchant';
-      const patternValue =
-        typeof payload.rulePatternValue === 'string' && payload.rulePatternValue.trim()
-          ? payload.rulePatternValue.trim().slice(0, 200)
-          : effectiveCounterparty.slice(0, 200);
+      const validPatternTypes = new Set([
+        'exact_merchant',
+        'token_contains',
+        'regex_safe',
+        'counterparty_key',
+        'vpa_handle',
+      ]);
+      let patternType;
+      let patternValue;
+      if (validPatternTypes.has(payload.rulePatternType) && typeof payload.rulePatternValue === 'string' && payload.rulePatternValue.trim()) {
+        patternType = payload.rulePatternType;
+        patternValue = payload.rulePatternValue.trim().slice(0, 200);
+      } else if (cpInfo.isPhonePayee) {
+        patternType = 'counterparty_key';
+        patternValue = effectiveKey.slice(0, 200);
+      } else if (!cpInfo.hasNamedPayee && effectiveVpaHandle) {
+        patternType = 'vpa_handle';
+        patternValue = effectiveVpaHandle.slice(0, 200);
+      } else {
+        patternType = 'counterparty_key';
+        patternValue = effectiveKey.slice(0, 200);
+      }
+
+      const displayLabel =
+        typeof payload.displayLabel === 'string' && payload.displayLabel.trim()
+          ? payload.displayLabel.trim().slice(0, 160)
+          : effectiveDisplay.slice(0, 160);
+
       const ruleDirection = ['credit', 'debit', 'both'].includes(payload.ruleDirection)
         ? payload.ruleDirection
         : row.direction || 'both';
 
       const ruleRes = await client.query(
         `INSERT INTO category_rules (
-           user_id, pattern_type, pattern_value, direction,
+           user_id, pattern_type, pattern_value, display_label, direction,
            assigned_category, assigned_type, hit_count, is_active
          )
-         VALUES ($1, $2, $3, $4, $5, $6, 1, TRUE)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 1, TRUE)
          ON CONFLICT (user_id, pattern_type, LOWER(pattern_value), direction)
          DO UPDATE SET
+           display_label = COALESCE(NULLIF(EXCLUDED.display_label, ''), category_rules.display_label),
            assigned_category = EXCLUDED.assigned_category,
            assigned_type = EXCLUDED.assigned_type,
            hit_count = category_rules.hit_count + 1,
            is_active = TRUE,
            updated_at = NOW()
          RETURNING *;`,
-        [userId, patternType, patternValue, ruleDirection, nextCategory, nextFlow.suggestedType]
+        [userId, patternType, patternValue, displayLabel, ruleDirection, nextCategory, nextFlow.suggestedType]
       );
       savedRule = ruleRes.rows[0];
 
-      // Apply to unposted, non-user-edited similar rows of the same user
+      // Apply immediately to ALL unposted, non-user-edited similar rows across ALL statements of this user
       const simRowsRes = await client.query(
-        `SELECT id, raw_description, clean_merchant, normalized_counterparty, direction
+        `SELECT id, statement_file_id, raw_description, clean_merchant, detected_channel,
+                normalized_counterparty, counterparty_display, counterparty_key, vpa_handle, direction
          FROM extracted_rows
          WHERE user_id = $1
            AND id <> $2
@@ -2099,11 +2228,17 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
       );
 
       for (const sr of simRowsRes.rows) {
-        const srNorm =
-          sr.normalized_counterparty ||
-          extractAndNormalizeCounterparty(sr.raw_description, sr.clean_merchant, 'OTHER').normalizedCounterparty;
+        const srChannel = sr.detected_channel || detectChannel(sr.raw_description);
+        const srCp = extractAndNormalizeCounterparty(sr.raw_description, sr.clean_merchant, srChannel);
+        const srNorm = sr.normalized_counterparty || srCp.normalizedCounterparty;
+        const srDisplay = sr.counterparty_display || srCp.counterpartyDisplay;
+        const srKey = sr.counterparty_key || srCp.counterpartyKey;
+        const srVpa = sr.vpa_handle || srCp.vpaHandle;
+
         const simRowObj = {
           normalizedCounterparty: srNorm,
+          counterpartyKey: srKey,
+          vpaHandle: srVpa,
           cleanMerchant: sr.clean_merchant,
           rawDescription: sr.raw_description,
           direction: sr.direction,
@@ -2118,6 +2253,11 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
                  classification_source = 'category_rule',
                  classification_confidence = $7,
                  classification_reason = $8,
+                 applied_rule_id = $9,
+                 normalized_counterparty = COALESCE(normalized_counterparty, $10),
+                 counterparty_display = COALESCE(counterparty_display, $11),
+                 counterparty_key = COALESCE(counterparty_key, $12),
+                 vpa_handle = COALESCE(vpa_handle, $13),
                  needs_review = FALSE,
                  updated_at = NOW()
              WHERE id = $1 AND user_id = $2;`,
@@ -2129,12 +2269,23 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
               nextFlow.suggestedFlowNature,
               nextCategory,
               CLASSIFICATION_THRESHOLDS.confidence.categoryRule.toFixed(3),
-              clampReason(`Applied confirmed rule "${patternValue}" -> ${nextCategory}`),
+              clampReason(`Applied confirmed rule "${displayLabel}" -> ${nextCategory}`),
+              savedRule.id,
+              srNorm,
+              srDisplay,
+              srKey,
+              srVpa,
             ]
           );
+          affectedStmtIds.add(sr.statement_file_id);
           updatedSimilarCount++;
         }
       }
+    }
+
+    // Refresh classification_summary on all affected statements
+    for (const sid of affectedStmtIds) {
+      await refreshStatementClassificationSummary(client, userId, sid);
     }
 
     await client.query('COMMIT');
@@ -2150,16 +2301,7 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
   return {
     preview,
     updatedSimilarCount,
-    savedRule: savedRule
-      ? {
-          id: savedRule.id,
-          patternType: savedRule.pattern_type,
-          patternValue: savedRule.pattern_value,
-          direction: savedRule.direction,
-          assignedCategory: savedRule.assigned_category,
-          assignedType: savedRule.assigned_type,
-        }
-      : null,
+    savedRule: savedRule ? formatCategoryRuleForApi(savedRule) : null,
   };
 }
 
@@ -2313,11 +2455,194 @@ function formatRecurringSeriesForPreview(s) {
   };
 }
 
+function formatCategoryRuleForApi(r) {
+  return {
+    id: r.id,
+    patternType: r.pattern_type,
+    patternValue: r.pattern_value,
+    displayLabel:
+      r.display_label ||
+      (r.pattern_type === 'counterparty_key' && /^[6-9]\d{9}$|^91[6-9]\d{9}$/.test(r.pattern_value)
+        ? `Phone ${r.pattern_value}`
+        : r.pattern_type === 'vpa_handle'
+        ? r.pattern_value
+        : formatCounterpartyTitleCase(r.pattern_value)),
+    direction: r.direction,
+    assignedCategory: r.assigned_category,
+    assignedType: r.assigned_type,
+    hitCount: Number(r.hit_count || 1),
+    appliedRowCount: r.applied_row_count !== undefined ? Number(r.applied_row_count) : undefined,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+async function refreshStatementClassificationSummary(clientOrPool, userId, statementId) {
+  const rowsRes = await clientOrPool.query(
+    `SELECT suggested_type, suggested_category, needs_review
+     FROM extracted_rows
+     WHERE statement_file_id = $1 AND user_id = $2;`,
+    [statementId, userId]
+  );
+  const summary = buildStatementClassificationSummary(
+    rowsRes.rows.map((r) => ({
+      suggestedType: r.suggested_type,
+      suggestedCategory: r.suggested_category,
+      needsReview: Boolean(r.needs_review),
+    }))
+  );
+  await clientOrPool.query(
+    `UPDATE statement_files
+     SET classification_summary = $3::jsonb,
+         updated_at = NOW()
+     WHERE id = $1 AND user_id = $2;`,
+    [statementId, userId, JSON.stringify(summary)]
+  );
+  return summary;
+}
+
+async function listUserCategoryRules(userId, clientOrPool = pool) {
+  const res = await clientOrPool.query(
+    `SELECT cr.*,
+            COUNT(er.id) FILTER (
+              WHERE er.posted_segregation_id IS NULL
+                AND er.classification_source = 'category_rule'
+                AND er.is_user_edited = FALSE
+            )::int AS applied_row_count
+     FROM category_rules cr
+     LEFT JOIN extracted_rows er
+       ON er.applied_rule_id = cr.id AND er.user_id = cr.user_id
+     WHERE cr.user_id = $1 AND cr.is_active = TRUE
+     GROUP BY cr.id
+     ORDER BY cr.created_at DESC;`,
+    [userId]
+  );
+  return res.rows.map(formatCategoryRuleForApi);
+}
+
+async function deleteUserCategoryRule(userId, ruleId) {
+  const validRuleId = assertUuid(ruleId, 'rule ID');
+  const client = await pool.connect();
+  let revertedRowCount = 0;
+
+  try {
+    await client.query('BEGIN');
+
+    const ruleRes = await client.query(
+      `SELECT id
+       FROM category_rules
+       WHERE id = $1 AND user_id = $2;`,
+      [validRuleId, userId]
+    );
+    if (ruleRes.rows.length === 0) {
+      throw new StatementClassificationError('RULE_NOT_FOUND', 'Category rule not found.', 404);
+    }
+
+    const affectedRes = await client.query(
+      `UPDATE extracted_rows
+       SET suggested_type = CASE WHEN direction = 'credit' THEN 'additional_income' ELSE 'additional_expense' END,
+           suggested_flow_type = CASE WHEN direction = 'credit' THEN 'income' ELSE 'expense' END,
+           suggested_flow_nature = 'additional',
+           suggested_category = 'Uncategorised',
+           classification_source = 'uncategorised',
+           classification_confidence = 0.300,
+           classification_reason = 'Category rule deleted — returned to Uncategorised for review',
+           applied_rule_id = NULL,
+           needs_review = TRUE,
+           updated_at = NOW()
+       WHERE user_id = $1
+         AND applied_rule_id = $2
+         AND posted_segregation_id IS NULL
+         AND is_user_edited = FALSE
+         AND classification_source = 'category_rule'
+       RETURNING statement_file_id;`,
+      [userId, validRuleId]
+    );
+    revertedRowCount = affectedRes.rowCount;
+
+    await client.query(
+      `DELETE FROM category_rules WHERE id = $1 AND user_id = $2;`,
+      [validRuleId, userId]
+    );
+
+    const affectedStmtIds = Array.from(new Set(affectedRes.rows.map((r) => r.statement_file_id)));
+    for (const sid of affectedStmtIds) {
+      await refreshStatementClassificationSummary(client, userId, sid);
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  return {
+    deletedRuleId: validRuleId,
+    revertedRowCount,
+  };
+}
+
+function buildUncategorisedPayeeGroups(formattedRows) {
+  const buckets = new Map();
+  for (const r of formattedRows) {
+    if (r.isSkipped || r.postedSegregationId !== null) continue;
+    if (r.suggestedCategory !== 'Uncategorised') continue;
+
+    const groupKey =
+      r.counterpartyKey ||
+      (r.vpaHandle ? String(r.vpaHandle).toLowerCase() : null) ||
+      buildCounterpartyMatchKey(r.normalizedCounterparty || r.cleanMerchant || 'UNKNOWN');
+
+    if (!buckets.has(groupKey)) {
+      buckets.set(groupKey, {
+        groupKey,
+        displayName: r.counterpartyDisplay || r.normalizedCounterparty || r.cleanMerchant || 'Unknown Transaction',
+        vpaHandle: r.vpaHandle || null,
+        isPhonePayee: Boolean(r.isPhonePayee),
+        directions: new Set(),
+        rowCount: 0,
+        totalPaise: 0n,
+        rowIds: [],
+        sampleRowId: r.id,
+      });
+    }
+    const b = buckets.get(groupKey);
+    b.rowCount++;
+    b.rowIds.push(r.id);
+    if (r.direction) b.directions.add(r.direction);
+    if (!b.vpaHandle && r.vpaHandle) b.vpaHandle = r.vpaHandle;
+    if (r.amountPaise !== null && r.amountPaise !== undefined) {
+      b.totalPaise += BigInt(r.amountPaise);
+    }
+  }
+
+  return Array.from(buckets.values())
+    .sort((a, b) => {
+      if (b.totalPaise > a.totalPaise) return 1;
+      if (b.totalPaise < a.totalPaise) return -1;
+      if (b.rowCount !== a.rowCount) return b.rowCount - a.rowCount;
+      return a.displayName.localeCompare(b.displayName);
+    })
+    .map((b) => ({
+      groupKey: b.groupKey,
+      displayName: b.displayName,
+      vpaHandle: b.vpaHandle,
+      isPhonePayee: b.isPhonePayee,
+      direction: b.directions.size === 1 ? Array.from(b.directions)[0] : 'mixed',
+      rowCount: b.rowCount,
+      totalAmount: paiseToDecimalString(b.totalPaise),
+      rowIds: b.rowIds,
+      sampleRowId: b.sampleRowId,
+    }));
+}
+
 async function getClassificationPreviewContext(clientOrPool, userId, stmtRow, formattedRows) {
   const bankAccountId = stmtRow.bank_account_id || null;
 
   // Compute account-wide covered months across all non-deleted statements of same bank_account_id
-  const [stmtsRes, seriesRes, creditCardState] = await Promise.all([
+  const [stmtsRes, seriesRes, creditCardState, categoryRules] = await Promise.all([
     clientOrPool.query(
       `SELECT statement_months
        FROM statement_files
@@ -2335,6 +2660,7 @@ async function getClassificationPreviewContext(clientOrPool, userId, stmtRow, fo
       [userId, bankAccountId]
     ),
     loadCreditCardState(clientOrPool, userId),
+    listUserCategoryRules(userId, clientOrPool),
   ]);
 
   const monthSet = new Set();
@@ -2392,6 +2718,8 @@ async function getClassificationPreviewContext(clientOrPool, userId, stmtRow, fo
       totalAmount: paiseToDecimalString(b.totalPaise),
     }));
 
+  const uncategorisedGroups = buildUncategorisedPayeeGroups(formattedRows);
+
   return {
     classificationAvailable: Boolean(stmtRow.classified_at),
     classifiedAt: stmtRow.classified_at || null,
@@ -2416,6 +2744,8 @@ async function getClassificationPreviewContext(clientOrPool, userId, stmtRow, fo
       fixedExpenses: formattedSeries.filter((s) => s.seriesKind === 'fixed_expense'),
     },
     creditCards,
+    uncategorisedGroups,
+    categoryRules,
   };
 }
 
@@ -2532,6 +2862,8 @@ module.exports = {
   respondToRecurringSeriesForUser,
   getClassificationPreviewContext,
   toggleCreditCardStatementsUploadedForUser,
+  listUserCategoryRules,
+  deleteUserCategoryRule,
   formatRecurringSeriesForPreview,
   deriveFlowTupleFromType,
 };

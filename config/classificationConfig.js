@@ -1,11 +1,15 @@
 /**
  * STS FINTECH PRIVATE LIMITED
- * Phase 4A Deterministic Classification Configuration
+ * Phase 4A/4C Deterministic Classification Configuration
  *
  * Centralizes all thresholds, tolerances, cadence ranges, channel rules,
- * counterparty normalization patterns, and deterministic dictionaries.
+ * counterparty normalization patterns, and loads the merchant dictionary
+ * from config/merchantDictionary.json.
  * Zero hardcoded magic thresholds inside classification logic.
  */
+
+const fs = require('fs');
+const path = require('path');
 
 const CANONICAL_CATEGORIES = Object.freeze([
   'Consulting',
@@ -104,30 +108,41 @@ const CHANNEL_PATTERNS = Object.freeze([
   { channel: 'ECS', regex: /(?:^|[\s/_\-*])ECS(?:$|[\s/_\-*:])/i },
   { channel: 'EMI', regex: /(?:^|[\s/_\-*])EMI(?:$|[\s/_\-*:])/i },
   { channel: 'ATM', regex: /(?:^|[\s/_\-*])(?:ATM|ATW|NWD|CASH\s*WDL|CASH\s*WITHDRAWAL|NFS\s*CASH)(?:$|[\s/_\-*:])/i },
-  { channel: 'POS', regex: /(?:^|[\s/_\-*])(?:POS|ECOM|PURCHASE\s+POS)(?:$|[\s/_\-*:])/i },
+  { channel: 'POS', regex: /(?:^|[\s/_\-*])(?:POS|ECOM|PURCHASE\s+POS|VPS|VIN)(?:$|[\s/_\-*:])/i },
   { channel: 'CARD', regex: /(?:^|[\s/_\-*])(?:VISA|MASTERCARD|RUPAY|DEBIT\s*CARD|CREDIT\s*CARD|CARD\s*AUTO[\s-]*DEBIT|CARD\s*BILL|DC\s*POS|CC\s*PAY)(?:$|[\s/_\-*:])/i },
   { channel: 'CHEQUE', regex: /(?:^|[\s/_\-*])(?:CHQ|CHEQUE|CLG|CLEARING)(?:$|[\s/_\-*:])/i },
-  { channel: 'INTEREST', regex: /(?:^|[\s/_\-*])(?:INT\.?\s*PD|INTEREST\s*(?:PAID|CREDIT|CR)|SB\s*INT)(?:$|[\s/_\-*:])/i },
+  { channel: 'INTEREST', regex: /(?:^|[\s/_\-*])(?:INT\.?\s*PD|INTEREST\s*(?:PAID|CREDIT|CR)|CREDIT\s*INTEREST|SB\s*INT)(?:$|[\s/_\-*:])/i },
   { channel: 'CHARGES', regex: /(?:^|[\s/_\-*])(?:CHG|CHARGES|MIN\s*BAL|SMS\s*ALERT|ANNUAL\s*FEE|MAINT\s*CHG|PENALTY)(?:$|[\s/_\-*:])/i },
 ]);
 
 const COUNTERPARTY_NOISE = Object.freeze({
   leadingChannelTokens: new Set([
-    'UPI', 'UPIAR', 'UPIAB', 'NEFT', 'IMPS', 'RTGS', 'NACH', 'ACH', 'ECS',
-    'EMI', 'ATM', 'ATW', 'NWD', 'POS', 'BIL', 'BBPS', 'MMT', 'VIN', 'VPS',
-    'IPS', 'CHQ', 'CLG', 'REV', 'CR', 'DR', 'DEBIT', 'CREDIT', 'TRF',
+    'UPI', 'UPIAR', 'UPIAB', 'UPIM', 'NEFT', 'IMPS', 'RTGS', 'NACH', 'ACH', 'ECS',
+    'EMI', 'ATM', 'ATW', 'NWD', 'WDL', 'POS', 'ECOM', 'PUR', 'PURCHASE', 'SI', 'DC', 'CARD',
+    'BIL', 'BILLPAY', 'BBPS', 'MMT', 'VIN', 'VPS', 'INB', 'TPT', 'MB',
+    'IPS', 'CHQ', 'CHEQUE', 'CLG', 'CLEARING', 'REV', 'CR', 'DR', 'DEBIT', 'CREDIT', 'TRF',
     'TRANSFER', 'PAYMENT', 'PAY', 'BILLDK', 'BILLDESK', 'RAZORPAY', 'PAYU',
-    'CASHFREE', 'REF', 'TXN', 'ORDER', 'INB', 'MB',
+    'CASHFREE', 'REF', 'TXN', 'ORDER', 'COLL', 'COLLECT', 'P2M', 'P2P', 'P2A', 'ONL', 'INTL',
   ]),
-  trailingNoiseTokens: new Set([
-    'PVT', 'PRIVATE', 'LIMITED', 'LTD', 'LLP', 'INC', 'CO', 'INDIA',
+  companySuffixTokens: new Set([
+    'PVT', 'LTD', 'LIMITED', 'CO', 'PRIVATE', 'LLP',
+  ]),
+  trailingLocationTokens: new Set([
     'BANGALORE', 'BENGALURU', 'MUMBAI', 'DELHI', 'NEWDELHI', 'CHENNAI',
     'HYDERABAD', 'PUNE', 'KOLKATA', 'GURGAON', 'GURUGRAM', 'NOIDA',
+    'AHMEDABAD', 'JAIPUR', 'KOCHI', 'CHANDIGARH', 'LUCKNOW', 'SURAT',
+    'INDORE', 'THANE', 'NAVI', 'VADODARA', 'COIMBATORE', 'NAGPUR',
+  ]),
+  trailingNoiseTokens: new Set([
+    'BANGALORE', 'BENGALURU', 'MUMBAI', 'DELHI', 'NEWDELHI', 'CHENNAI',
+    'HYDERABAD', 'PUNE', 'KOLKATA', 'GURGAON', 'GURUGRAM', 'NOIDA',
+    'AHMEDABAD', 'JAIPUR', 'KOCHI', 'CHANDIGARH', 'LUCKNOW', 'SURAT',
+    'INDORE', 'THANE',
     'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'SEPT',
     'OCT', 'NOV', 'DEC',
   ]),
   ifscRegex: /\b[A-Z]{4}0[A-Z0-9]{6}\b/gi,
-  upiHandleRegex: /\b[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\b/gi,
+  upiHandleRegex: /[A-Za-z0-9._+]+@[A-Za-z0-9.]+/gi,
   maskedCardOrAcctRegex: /\b(?:\d{2,6}[Xx*]{2,10}\d{2,4}|[Xx*]{4,}\d{4})\b/g,
   dateTokenRegex: /\b(?:\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{4}[/-]\d{1,2}[/-]\d{1,2}|(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|SEPT|OCT|NOV|DEC)[-/\s]?\d{2,4})\b/gi,
   longNumericIdRegex: /\b[A-Z0-9]*\d{5,}[A-Z0-9]*\b/gi,
@@ -159,54 +174,47 @@ const EXPENSE_KIND_PATTERNS = Object.freeze({
   emiRegex: /\b(?:EMI|HOME\s*LOAN|CAR\s*LOAN|AUTO\s*LOAN|PERSONAL\s*LOAN|EDUCATION\s*LOAN|BAJAJ\s*FINSERV|BAJAJ\s*FINANCE|HDFC\s*LTD|LIC\s*HOUSING|TATA\s*CAPITAL|LOAN\s*REPAYMENT)\b/i,
   insuranceRegex: /\b(?:LIC|HDFC\s*LIFE|ICICI\s*PRU|SBI\s*LIFE|MAX\s*LIFE|HDFC\s*ERGO|STAR\s*HEALTH|NIVA\s*BUPA|ACKO|DIGIT\s*INSURANCE|BAJAJ\s*ALLIANZ|INSURANCE|TERM\s*PLAN|HEALTH\s*POLICY)\b/i,
   subscriptionRegex: /\b(?:NETFLIX|SPOTIFY|AMAZON\s*PRIME|PRIME\s*VIDEO|HOTSTAR|DISNEY|YOUTUBE\s*PREMIUM|APPLE\.?COM|GOOGLE\s*ONE|ICLOUD|ADOBE|FIGMA|NOTION|CHATGPT|OPENAI|GITHUB|SLACK|ZOOM|MICROSOFT\s*365|CANVA|ZEE5|SONYLIV|SUBSCRIPTION|MEMBERSHIP)\b/i,
-  utilityBillRegex: /\b(?:ELECTRICITY|BESCOM|TATA\s*POWER|ADANI\s*ELECTRICITY|MAHAVITARAN|MSEDCL|CESC|TORRENT\s*POWER|UPPCL|DHBVN|PSPCL|POWER\s*BILL|WATER\s*BILL|BWSSB|DJB|PIPED\s*GAS|IGL|MGL|ADANI\s*GAS|POSTPAID|AIRTEL|JIO\s*(?:FIBER|POSTPAID)?|VODAFONE|VI\s*POSTPAID|BSNL|ACT\s*FIBERNET|HATHWAY|BROADBAND|DTH|TATA\s*PLAY|UTILITY|BBPS)\b/i,
+  utilityBillRegex: /\b(?:ELECTRICITY|BESCOM|TNPDCL|TNEB|TATA\s*POWER|ADANI\s*ELECTRICITY|MAHAVITARAN|MSEDCL|CESC|TORRENT\s*POWER|UPPCL|DHBVN|PSPCL|POWER\s*BILL|WATER\s*BILL|BWSSB|DJB|PIPED\s*GAS|IGL|MGL|ADANI\s*GAS|POSTPAID|AIRTEL|JIO\s*(?:FIBER|POSTPAID)?|VODAFONE|VI\s*POSTPAID|BSNL|ACT\s*FIBERNET|HATHWAY|BROADBAND|DTH|TATA\s*PLAY|UTILITY|BBPS)\b/i,
 });
 
-const MERCHANT_DICTIONARY = Object.freeze([
-  // Payroll / Salary / Retainer / Consulting
-  { pattern: /\b(?:SALARY|PAYROLL|STIPEND|WAGES|REMUNERATION)\b/i, category: 'Payroll & Salaries', direction: 'credit' },
-  { pattern: /\b(?:RETAINER|MONTHLY\s*RETAINER)\b/i, category: 'Retainer', direction: 'credit' },
-  { pattern: /\b(?:CONSULTING|ADVISORY|FREELANCE)\b/i, category: 'Consulting', direction: 'credit' },
+function escapeRegexLiteral(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-  // Office Rent & House Rent (check Office Rent before generic House Rent)
-  { pattern: EXPENSE_KIND_PATTERNS.officeRentRegex, category: 'Office Rent', direction: 'debit' },
-  { pattern: EXPENSE_KIND_PATTERNS.houseRentRegex, category: 'House Rent', direction: 'debit' },
+function buildVpaLocalRegex(keywords = []) {
+  const cleaned = (Array.isArray(keywords) ? keywords : [])
+    .map((k) => String(k || '').trim().toLowerCase())
+    .filter(Boolean);
+  if (cleaned.length === 0) return null;
+  const alts = cleaned.map(escapeRegexLiteral).join('|');
+  return new RegExp(
+    `(?:^|[._-])(?:${alts})(?:$|[._-\\d]|pay|upi|app|club|in|ind|india|web|shop|store|mart|order|orders|media|eats|cab|cabs|fiber|postpaid|recharge|rail|bill|card|money|coin|mf|wealth|health|life|ins|power|gas)`,
+    'i'
+  );
+}
 
-  // Utilities & Bills
-  { pattern: EXPENSE_KIND_PATTERNS.utilityBillRegex, category: 'Utilities & Bills', direction: 'debit' },
+function loadMerchantDictionaryFromJson() {
+  const dictPath = path.join(__dirname, 'merchantDictionary.json');
+  const raw = fs.readFileSync(dictPath, 'utf8');
+  const parsed = JSON.parse(raw);
+  const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
 
-  // Software Subscriptions
-  { pattern: EXPENSE_KIND_PATTERNS.subscriptionRegex, category: 'Software Subscription', direction: 'debit' },
+  return Object.freeze(
+    entries.map((entry) =>
+      Object.freeze({
+        id: entry.id,
+        category: entry.category,
+        direction: entry.direction || 'debit',
+        source: entry.source || 'merchant_dictionary',
+        pattern: new RegExp(entry.patternRegex, 'i'),
+        vpaLocalKeywords: Object.freeze(Array.isArray(entry.vpaLocalKeywords) ? entry.vpaLocalKeywords : []),
+        vpaLocalRegex: buildVpaLocalRegex(entry.vpaLocalKeywords),
+      })
+    )
+  );
+}
 
-  // Infrastructure & Cloud
-  { pattern: /\b(?:AWS|AMAZON\s*WEB\s*SERVICES|GOOGLE\s*CLOUD|GCP|AZURE|CLOUDFLARE|VERCEL|DIGITALOCEAN|HEROKU|NETLIFY|DATADOG|SENTRY)\b/i, category: 'Infrastructure & Cloud', direction: 'debit' },
-
-  // Loans & EMI (checked before Insurance so LIC HOUSING matches Loans & EMI)
-  { pattern: EXPENSE_KIND_PATTERNS.emiRegex, category: 'Loans & EMI', direction: 'debit' },
-
-  // Insurance
-  { pattern: EXPENSE_KIND_PATTERNS.insuranceRegex, category: 'Insurance', direction: 'debit' },
-
-  // Legal & Compliance
-  { pattern: /\b(?:CLEARTAX|VAKILSEARCH|GST\s*PAYMENT|INCOME\s*TAX|CHALLAN|ADVOCATE|LEGAL\s*FEE|AUDIT\s*FEE|CHARTERED\s*ACCOUNTANT)\b/i, category: 'Legal & Compliance', direction: 'debit' },
-
-  // Operations & Travel
-  { pattern: /\b(?:UBER|OLA|RAPIDO|IRCTC|INDIGO|AIR\s*INDIA|VISTARA|AKASA|MAKEMYTRIP|GOIBIBO|REDBUS|METRO\s*RAIL|FASTAG|PETROL|DIESEL|HPCL|BPCL|IOCL|INDIAN\s*OIL)\b/i, category: 'Operations & Travel', direction: 'debit' },
-
-  // Investment & Yield
-  { pattern: /\b(?:INT\.?\s*PD|INTEREST\s*(?:PAID|CREDIT|CR)|SB\s*INT|DIVIDEND|FD\s*INTEREST)\b/i, category: 'Investment & Yield', direction: 'credit' },
-  { pattern: SPECIAL_FLOW_PATTERNS.investmentRegex, category: 'Investment & Yield', direction: 'both' },
-
-  // Food & Dining (incl. groceries)
-  { pattern: /\b(?:SWIGGY|ZOMATO|BLINKIT|ZEPTO|INSTAMART|BIGBASKET|DMART|RELIANCE\s*SMART|RELIANCE\s*FRESH|JIOMART|KIRANA(?:\s*STORE)?|SUPERMARKET|PROVISION\s*STORE|STARBUCKS|CAFE\s*COFFEE|MCDONALD|DOMINOS|PIZZA\s*HUT|KFC|BURGER\s*KING|RESTAURANT|FOOD|DINING)\b/i, category: 'Food & Dining', direction: 'debit' },
-
-  // Shopping
-  { pattern: /\b(?:AMAZON\s*IN|AMAZON\s*INDIA|AMAZON\s*PAY(?:\s*INDIA)?|AMAZON|AMZN|FLIPKART|MYNTRA|AJIO|NYKAA|MEESHO|TATACLIQ|RELIANCE\s*DIGITAL|CROMA|DECATHLON)\b/i, category: 'Shopping', direction: 'debit' },
-
-  // General consumer / pharmacy / entertainment / bank fees
-  { pattern: /\b(?:BOOKMYSHOW|PHARMEASY|APOLLO\s*PHARMACY|MEDPLUS|1MG)\b/i, category: 'General', direction: 'debit' },
-  { pattern: /\b(?:SMS\s*ALERT|MIN\s*BAL|MAINT\s*CHG|BANK\s*CHARGES|ANNUAL\s*FEE)\b/i, category: 'General', direction: 'debit' },
-]);
+const MERCHANT_DICTIONARY = loadMerchantDictionaryFromJson();
 
 module.exports = {
   CANONICAL_CATEGORIES,
@@ -217,4 +225,5 @@ module.exports = {
   SPECIAL_FLOW_PATTERNS,
   EXPENSE_KIND_PATTERNS,
   MERCHANT_DICTIONARY,
+  loadMerchantDictionaryFromJson,
 };

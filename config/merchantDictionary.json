@@ -1,0 +1,175 @@
+{
+  "version": 1,
+  "description": "Deterministic merchant & VPA local-part dictionary for Phase 4A/4C classification. VPA matching strictly inspects ONLY the local part before '@'; the domain after '@' is never evidence.",
+  "entries": [
+    {
+      "id": "payroll_salaries",
+      "category": "Payroll & Salaries",
+      "direction": "credit",
+      "source": "regex_rule",
+      "patternRegex": "\\b(?:SALARY|PAYROLL|STIPEND|WAGES|REMUNERATION)\\b",
+      "vpaLocalKeywords": []
+    },
+    {
+      "id": "retainer_income",
+      "category": "Retainer",
+      "direction": "credit",
+      "source": "regex_rule",
+      "patternRegex": "\\b(?:RETAINER|MONTHLY\\s*RETAINER)\\b",
+      "vpaLocalKeywords": []
+    },
+    {
+      "id": "consulting_income",
+      "category": "Consulting",
+      "direction": "credit",
+      "source": "regex_rule",
+      "patternRegex": "\\b(?:CONSULTING|ADVISORY|FREELANCE)\\b",
+      "vpaLocalKeywords": []
+    },
+    {
+      "id": "office_rent",
+      "category": "Office Rent",
+      "direction": "debit",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:OFFICE\\s*RENT|COMMERCIAL\\s*RENT|COWORK|WEWORK|91SPRINGBOARD|AWFIS|WORKSPACE\\s*RENT)\\b",
+      "vpaLocalKeywords": ["wework", "awfis", "91springboard"]
+    },
+    {
+      "id": "house_rent",
+      "category": "House Rent",
+      "direction": "debit",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:HOUSE\\s*RENT|FLAT\\s*RENT|HOME\\s*RENT|APARTMENT\\s*RENT|LANDLORD|NOBROKER|MYGATE\\s*RENT|CRED\\s*RENT|PG\\s*RENT|HOSTEL\\s*RENT|LEASE\\s*RENT|RENT)\\b",
+      "vpaLocalKeywords": ["nobroker", "mygaterent", "credrent"]
+    },
+    {
+      "id": "utilities_and_bills",
+      "category": "Utilities & Bills",
+      "direction": "debit",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:ELECTRICITY|BESCOM|TNPDCL|TNEB|TATA\\s*POWER|ADANI\\s*ELECTRICITY|MAHAVITARAN|MSEDCL|CESC|TORRENT\\s*POWER|UPPCL|DHBVN|PSPCL|POWER\\s*BILL|WATER\\s*BILL|BWSSB|DJB|PIPED\\s*GAS|IGL|MGL|ADANI\\s*GAS|POSTPAID|AIRTEL|JIO\\s*(?:FIBER|POSTPAID)?|VODAFONE|VI\\s*POSTPAID|BSNL|ACT\\s*FIBERNET|HATHWAY|BROADBAND|DTH|TATA\\s*PLAY|UTILITY|BBPS)\\b",
+      "vpaLocalKeywords": [
+        "bescom", "tnpdcl", "tneb", "tatapower", "adanielectricity", "msedcl", "mahavitaran",
+        "cesc", "torrentpower", "uppcl", "bwssb", "igl", "mgl", "adanigas",
+        "airtel", "jio", "myjio", "jiofiber", "vodafone", "bsnl", "actfibernet", "hathway", "tataplay", "tatasky", "bbps"
+      ]
+    },
+    {
+      "id": "software_subscription",
+      "category": "Software Subscription",
+      "direction": "debit",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:NETFLIX|SPOTIFY|AMAZON\\s*PRIME|PRIME\\s*VIDEO|HOTSTAR|DISNEY|YOUTUBE\\s*PREMIUM|APPLE\\.?COM|GOOGLE\\s*ONE|ICLOUD|ADOBE|FIGMA|NOTION|CHATGPT|OPENAI|GITHUB|SLACK|ZOOM|MICROSOFT\\s*365|CANVA|ZEE5|SONYLIV|SUBSCRIPTION|MEMBERSHIP)\\b",
+      "vpaLocalKeywords": [
+        "netflix", "spotify", "amazonprime", "primevideo", "hotstar", "disney",
+        "youtube", "apple", "googleone", "adobe", "figma", "notion", "openai", "chatgpt",
+        "github", "slack", "zoom", "canva", "zee5", "sonyliv"
+      ]
+    },
+    {
+      "id": "infrastructure_and_cloud",
+      "category": "Infrastructure & Cloud",
+      "direction": "debit",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:AWS|AMAZON\\s*WEB\\s*SERVICES|GOOGLE\\s*CLOUD|GCP|AZURE|CLOUDFLARE|VERCEL|DIGITALOCEAN|HEROKU|NETLIFY|DATADOG|SENTRY)\\b",
+      "vpaLocalKeywords": ["aws", "gcp", "azure", "cloudflare", "vercel", "digitalocean", "netlify"]
+    },
+    {
+      "id": "loans_and_emi",
+      "category": "Loans & EMI",
+      "direction": "debit",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:EMI|HOME\\s*LOAN|CAR\\s*LOAN|AUTO\\s*LOAN|PERSONAL\\s*LOAN|EDUCATION\\s*LOAN|BAJAJ\\s*FINSERV|BAJAJ\\s*FINANCE|HDFC\\s*LTD|LIC\\s*HOUSING|TATA\\s*CAPITAL|LOAN\\s*REPAYMENT)\\b",
+      "vpaLocalKeywords": ["bajajfinserv", "bajajfinance", "lichousing", "tatacapital"]
+    },
+    {
+      "id": "insurance",
+      "category": "Insurance",
+      "direction": "debit",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:LIC|HDFC\\s*LIFE|ICICI\\s*PRU|SBI\\s*LIFE|MAX\\s*LIFE|HDFC\\s*ERGO|STAR\\s*HEALTH|NIVA\\s*BUPA|ACKO|DIGIT\\s*INSURANCE|BAJAJ\\s*ALLIANZ|INSURANCE|TERM\\s*PLAN|HEALTH\\s*POLICY)\\b",
+      "vpaLocalKeywords": [
+        "lic", "hdfclife", "icicipru", "sbilife", "maxlife", "hdfcergo",
+        "starhealth", "nivabupa", "acko", "godigit", "bajajallianz", "policybazaar"
+      ]
+    },
+    {
+      "id": "legal_and_compliance",
+      "category": "Legal & Compliance",
+      "direction": "debit",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:CLEARTAX|VAKILSEARCH|GST\\s*PAYMENT|INCOME\\s*TAX|CHALLAN|ADVOCATE|LEGAL\\s*FEE|AUDIT\\s*FEE|CHARTERED\\s*ACCOUNTANT)\\b",
+      "vpaLocalKeywords": ["cleartax", "vakilsearch", "incometax"]
+    },
+    {
+      "id": "operations_and_travel",
+      "category": "Operations & Travel",
+      "direction": "debit",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:UBER|OLA|RAPIDO|IRCTC|INDIGO|AIR\\s*INDIA|VISTARA|AKASA|MAKEMYTRIP|GOIBIBO|REDBUS|METRO\\s*RAIL|FASTAG|PETROL|DIESEL|HPCL|BPCL|IOCL|INDIAN\\s*OIL)\\b",
+      "vpaLocalKeywords": [
+        "uber", "ola", "rapido", "irctc", "indigo", "airindia", "akasa",
+        "makemytrip", "mmt", "goibibo", "redbus", "fastag", "hpcl", "bpcl", "iocl", "nammayatri"
+      ]
+    },
+    {
+      "id": "investment_yield_credit",
+      "category": "Investment & Yield",
+      "direction": "credit",
+      "source": "regex_rule",
+      "patternRegex": "\\b(?:INT\\.?\\s*PD|INTEREST\\s*(?:PAID|CREDIT|CR)|CREDIT\\s*INTEREST|SB\\s*INT|DIVIDEND|FD\\s*INTEREST)\\b",
+      "vpaLocalKeywords": []
+    },
+    {
+      "id": "investment_sip",
+      "category": "Investment & Yield",
+      "direction": "both",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:ZERODHA\\s*COIN|COIN\\s*BY\\s*ZERODHA|ZERODHA|GROWW|KUVERA|MFCENTRAL|CAMS|KFINTECH|MUTUAL\\s*FUND|MF\\s*SIP|SIP\\s*DEBIT|PPFAS|PARAG\\s*PARIKH|NIPPON\\s*INDIA\\s*MF|HDFC\\s*MF|SBI\\s*MF|ICICI\\s*PRU\\s*MF|AXIS\\s*MF|MIRAE\\s*ASSET|QUANT\\s*MF|MOTILAL\\s*OSWAL|SMALLCASE|INDMONEY|UPSTOX|ANGEL\\s*ONE|NPS\\s*CONTRIBUTION|PPF\\s*DEPOSIT|SOVEREIGN\\s*GOLD)\\b",
+      "vpaLocalKeywords": [
+        "zerodha", "groww", "kuvera", "mfcentral", "cams", "kfintech",
+        "ppfas", "smallcase", "indmoney", "upstox", "angelone"
+      ]
+    },
+    {
+      "id": "food_and_dining",
+      "category": "Food & Dining",
+      "direction": "debit",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:SWIGGY|ZOMATO|BLINKIT|ZEPTO|INSTAMART|BIGBASKET|DMART|RELIANCE\\s*SMART|RELIANCE\\s*FRESH|JIOMART|KIRANA(?:\\s*STORE)?|SUPERMARKET|PROVISION\\s*STORE|STARBUCKS|CAFE\\s*COFFEE|MCDONALD|DOMINOS|PIZZA\\s*HUT|KFC|BURGER\\s*KING|RESTAURANT|FOOD|DINING)\\b",
+      "vpaLocalKeywords": [
+        "swiggy", "zomato", "blinkit", "zepto", "instamart", "bigbasket",
+        "dmart", "jiomart", "starbucks", "mcdonalds", "dominos", "pizzahut", "kfc", "burgerking", "eatsure", "licious"
+      ]
+    },
+    {
+      "id": "shopping",
+      "category": "Shopping",
+      "direction": "debit",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:AMAZON\\s*IN|AMAZON\\s*INDIA|AMAZON\\s*PAY(?:\\s*INDIA)?|AMAZON|AMZN|FLIPKART|MYNTRA|AJIO|NYKAA|MEESHO|TATACLIQ|RELIANCE\\s*DIGITAL|CROMA|DECATHLON)\\b",
+      "vpaLocalKeywords": [
+        "amazon", "amzn", "flipkart", "myntra", "ajio", "nykaa", "meesho",
+        "tatacliq", "croma", "decathlon", "reliancedigital"
+      ]
+    },
+    {
+      "id": "general_consumer",
+      "category": "General",
+      "direction": "debit",
+      "source": "merchant_dictionary",
+      "patternRegex": "\\b(?:BOOKMYSHOW|PHARMEASY|APOLLO\\s*PHARMACY|MEDPLUS|1MG|URBAN\\s*COMPANY)\\b",
+      "vpaLocalKeywords": [
+        "bookmyshow", "pharmeasy", "apollopharmacy", "medplus", "1mg", "tataneu", "urbancompany"
+      ]
+    },
+    {
+      "id": "general_bank_charges",
+      "category": "General",
+      "direction": "debit",
+      "source": "regex_rule",
+      "patternRegex": "\\b(?:SMS\\s*ALERT|MIN\\s*BAL|MAINT\\s*CHG|BANK\\s*CHARGES|ANNUAL\\s*FEE)\\b",
+      "vpaLocalKeywords": []
+    }
+  ]
+}

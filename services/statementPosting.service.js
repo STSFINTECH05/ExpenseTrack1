@@ -52,6 +52,14 @@ function formatCounterpartyTitleCase(str) {
 }
 
 function sanitizeCleanLedgerName(row) {
+  const display = row.counterparty_display ? String(row.counterparty_display).trim() : '';
+  if (display && display.toUpperCase() !== 'UNKNOWN') {
+    const cleanedDisplay = display
+      .replace(/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleanedDisplay) return cleanedDisplay.slice(0, 255);
+  }
   const norm = row.normalized_counterparty ? String(row.normalized_counterparty).trim() : '';
   const clean = row.clean_merchant ? String(row.clean_merchant).trim() : '';
   const isGenericClean =

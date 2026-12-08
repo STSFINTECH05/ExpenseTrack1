@@ -21,6 +21,7 @@ const {
 } = require('./statementPasswordCache.service');
 const { getClassificationPreviewContext } = require('./statementClassification.service');
 const { computeStatementWitnessKeys } = require('../utils/statementWitness');
+const { detectChannel, extractAndNormalizeCounterparty } = require('./descriptionNormalizer.service');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const IMAGE_ONLY_FORMATS = new Set(['jpg', 'png', 'heic', 'photo_group']);
@@ -156,6 +157,24 @@ function formatPreviewStatement(row) {
 }
 
 function formatExtractedRowForPreview(row) {
+  const channel = row.detected_channel || detectChannel(row.raw_description);
+  const cpInfo =
+    row.counterparty_display && row.counterparty_key
+      ? null
+      : extractAndNormalizeCounterparty(row.raw_description, row.clean_merchant, channel);
+  const counterpartyDisplay =
+    row.counterparty_display ||
+    cpInfo?.counterpartyDisplay ||
+    row.normalized_counterparty ||
+    row.clean_merchant ||
+    null;
+  const counterpartyKey = row.counterparty_key || cpInfo?.counterpartyKey || null;
+  const vpaHandle = row.vpa_handle || cpInfo?.vpaHandle || null;
+  const isPhonePayee = Boolean(
+    (counterpartyKey && /^[6-9]\d{9}$|^91[6-9]\d{9}$/.test(counterpartyKey)) ||
+      /^Phone\s+[6-9]\d{9}$/i.test(String(counterpartyDisplay || ''))
+  );
+
   return {
     id: row.id,
     rowIndex: Number(row.row_index),
@@ -178,6 +197,11 @@ function formatExtractedRowForPreview(row) {
     bankReference: row.bank_reference || null,
     detectedChannel: row.detected_channel || null,
     normalizedCounterparty: row.normalized_counterparty || null,
+    counterpartyDisplay,
+    counterpartyKey,
+    vpaHandle,
+    isPhonePayee,
+    appliedRuleId: row.applied_rule_id || null,
     precisionFlagged: Boolean(row.precision_flagged),
     accuracyStatus: row.accuracy_status || 'passed',
     accuracyErrors: Array.isArray(row.accuracy_errors) ? row.accuracy_errors : [],
