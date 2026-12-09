@@ -575,7 +575,7 @@ async function checkLiveness(options = {}) {
 }
 
 const PERSONAL_CLASSIFY_TIMEOUT_MS = 2500;
-const STATEMENT_EXTRACT_TIMEOUT_MS = 30000;
+const STATEMENT_EXTRACT_TIMEOUT_MS = 60000;
 
 /**
  * Retrieves the detailed model registry status (/internal/v2/models/status).

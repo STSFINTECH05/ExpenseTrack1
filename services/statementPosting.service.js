@@ -454,14 +454,16 @@ async function getPostingPreviewForUser(userId, statementId) {
     analysis;
 
   const ledgerPostingEnabled = isLedgerPostingEnabled();
-  const isVerified = stmt.reconciliation_status === 'verified';
+  const reconcStatus = stmt.reconciliation_status || 'unverified';
+  const isVerified = reconcStatus === 'verified';
+  const isChainVerified = reconcStatus === 'chain_verified';
   const isClassified = Boolean(stmt.classified_at);
 
   const blockingReasons = [];
   if (!ledgerPostingEnabled) {
     blockingReasons.push('Ledger posting is disabled by server configuration.');
   }
-  if (!isVerified) {
+  if (!isVerified && !isChainVerified) {
     blockingReasons.push(buildReconciliationBlockingMessage(stmt));
   }
   if (!isClassified) {
@@ -480,7 +482,17 @@ async function getPostingPreviewForUser(userId, statementId) {
     ledgerPostingEnabled,
     statementId: stmt.id,
     status: stmt.status,
-    reconciliationStatus: stmt.reconciliation_status,
+    reconciliationStatus: reconcStatus,
+    requiresChainAcknowledgement: isChainVerified,
+    chainAcknowledgementLabel: isChainVerified ? 'I checked the last transaction' : null,
+    openingSource: stmt.reconciliation_details?.openingSource || null,
+    closingSource: stmt.reconciliation_details?.closingSource || null,
+    tailIndependentlyVerified:
+      stmt.reconciliation_details?.tailIndependentlyVerified ?? (isVerified ? true : null),
+    tailVerificationNote:
+      stmt.reconciliation_details?.tailVerificationNote ||
+      (isChainVerified ? 'tail not independently verified' : null),
+    openingVerificationNote: stmt.reconciliation_details?.openingVerificationNote || null,
     canPost: blockingReasons.length === 0,
     blockingReasons,
     alreadyPostedCount: alreadyPosted.length,
@@ -520,7 +532,7 @@ async function getPostingPreviewForUser(userId, statementId) {
 async function postStatementToLedgerForUser(
   userId,
   statementId,
-  { injectFailureAtRowIndex = null } = {}
+  { injectFailureAtRowIndex = null, acknowledgeChainVerified = false } = {}
 ) {
   assertLedgerPostingEnabled();
   const validStmtId = assertUuid(statementId, 'statement ID');
@@ -542,7 +554,20 @@ async function postStatementToLedgerForUser(
       rowsToPost,
     } = analysis;
 
-    if (stmt.reconciliation_status !== 'verified') {
+    const reconcStatus = stmt.reconciliation_status || 'unverified';
+    if (reconcStatus === 'chain_verified') {
+      if (acknowledgeChainVerified !== true) {
+        throw new StatementPostingError(
+          'CHAIN_ACKNOWLEDGEMENT_REQUIRED',
+          'Running balance chain is continuous, but nothing printed confirms the end of the statement (tail not independently verified). Tick "I checked the last transaction" before posting.',
+          409,
+          {
+            requiresChainAcknowledgement: true,
+            acknowledgementLabel: 'I checked the last transaction',
+          }
+        );
+      }
+    } else if (reconcStatus !== 'verified') {
       throw new StatementPostingError(
         'STATEMENT_NOT_VERIFIED',
         buildReconciliationBlockingMessage(stmt),
@@ -605,7 +630,11 @@ async function postStatementToLedgerForUser(
             userId,
             validStmtId,
             duplicatesToSkip.length,
-            JSON.stringify({ idempotentOrAllDuplicate: true }),
+            JSON.stringify({
+              idempotentOrAllDuplicate: true,
+              reconciliationStatus: reconcStatus,
+              acknowledgedChainVerified: reconcStatus === 'chain_verified',
+            }),
           ]
         );
       }
@@ -793,7 +822,11 @@ async function postStatementToLedgerForUser(
         postedCount,
         duplicatesToSkip.length,
         skippedReview.length,
-        JSON.stringify({ statementStatus: nextStmtStatus }),
+        JSON.stringify({
+          statementStatus: nextStmtStatus,
+          reconciliationStatus: reconcStatus,
+          acknowledgedChainVerified: reconcStatus === 'chain_verified',
+        }),
       ]
     );
 

@@ -377,10 +377,48 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
   }
 
   // -------------------------------------------------------------------------
-  // Check 4: Opening + Credits - Debits = Closing (ONLY if file declares both)
+  // Check 4: Opening + Credits - Debits = Closing (independent pass ONLY if printed)
   // -------------------------------------------------------------------------
-  const hasOpening = meta.opening_balance !== null && meta.opening_balance !== undefined && String(meta.opening_balance).trim() !== '';
-  const hasClosing = meta.closing_balance !== null && meta.closing_balance !== undefined && String(meta.closing_balance).trim() !== '';
+  const rawClosingInput =
+    meta.closing_balance !== null && meta.closing_balance !== undefined && String(meta.closing_balance).trim() !== ''
+      ? meta.closing_balance
+      : meta.clear_balance;
+
+  const hasOpening =
+    meta.opening_balance !== null && meta.opening_balance !== undefined && String(meta.opening_balance).trim() !== '';
+  const hasClosing =
+    rawClosingInput !== null && rawClosingInput !== undefined && String(rawClosingInput).trim() !== '';
+
+  const openingSource = !hasOpening
+    ? 'none'
+    : meta.opening_source === 'derived'
+    ? 'derived'
+    : 'printed';
+  const closingSource = !hasClosing
+    ? 'none'
+    : meta.closing_source === 'derived'
+    ? 'derived'
+    : 'printed';
+  const closingBalanceSource =
+    meta.closing_balance_source ||
+    (closingSource === 'printed'
+      ? meta.clear_balance !== null && meta.clear_balance !== undefined && meta.closing_balance == null
+        ? 'clear_balance'
+        : 'printed'
+      : closingSource === 'derived'
+      ? 'derived_from_last_row'
+      : null);
+
+  let clearBalanceDecimal = null;
+  if (meta.clear_balance !== null && meta.clear_balance !== undefined && String(meta.clear_balance).trim() !== '') {
+    const parsedClear = parseDecimalToPaise(meta.clear_balance);
+    clearBalanceDecimal = parsedClear.valid ? paiseToDecimalString(parsedClear.paise) : String(meta.clear_balance);
+  }
+
+  const tailIndependentlyVerified = closingSource === 'printed';
+  const tailVerificationNote = tailIndependentlyVerified ? null : 'tail not independently verified';
+  const openingVerificationNote =
+    openingSource === 'derived' ? 'first row amount not independently confirmed' : null;
 
   let openingBalancePaise = null;
   let closingBalancePaise = null;
@@ -391,25 +429,39 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
     openingClosingCheck = {
       status: 'not_verifiable',
       reason: !hasOpening && !hasClosing
-        ? 'Opening and closing balances were not present in statement metadata.'
+        ? 'Opening and closing balances were not present in statement metadata (tail not independently verified).'
         : !hasOpening
         ? 'Opening balance was not present in statement metadata.'
-        : 'Closing balance was not present in statement metadata.',
+        : 'Closing balance was not present in statement metadata (tail not independently verified).',
       openingBalance: hasOpening ? String(meta.opening_balance) : null,
-      closingBalance: hasClosing ? String(meta.closing_balance) : null,
+      closingBalance: hasClosing ? String(rawClosingInput) : null,
+      openingSource,
+      closingSource,
+      closingBalanceSource,
+      clearBalance: clearBalanceDecimal,
+      tailIndependentlyVerified,
+      tailVerificationNote,
+      openingVerificationNote,
       expectedClosingBalance: null,
       delta: null,
     };
   } else {
     const openParsed = parseDecimalToPaise(meta.opening_balance);
-    const closeParsed = parseDecimalToPaise(meta.closing_balance);
+    const closeParsed = parseDecimalToPaise(rawClosingInput);
 
     if (!openParsed.valid || !closeParsed.valid) {
       openingClosingCheck = {
         status: 'failed',
         reason: 'Opening or closing balance metadata has invalid decimal format or >2 decimal places.',
         openingBalance: String(meta.opening_balance),
-        closingBalance: String(meta.closing_balance),
+        closingBalance: String(rawClosingInput),
+        openingSource,
+        closingSource,
+        closingBalanceSource,
+        clearBalance: clearBalanceDecimal,
+        tailIndependentlyVerified,
+        tailVerificationNote,
+        openingVerificationNote,
         expectedClosingBalance: null,
         delta: null,
       };
@@ -423,29 +475,86 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
           reason: `Cannot verify opening/closing totals because ${rowsWithInvalidOrFlaggedAmount} row(s) have invalid or >2 decimal amounts.`,
           openingBalance: paiseToDecimalString(openingBalancePaise),
           closingBalance: paiseToDecimalString(closingBalancePaise),
+          openingSource,
+          closingSource,
+          closingBalanceSource,
+          clearBalance: clearBalanceDecimal,
+          tailIndependentlyVerified,
+          tailVerificationNote,
+          openingVerificationNote,
           expectedClosingBalance: null,
           delta: null,
         };
       } else {
         const expectedClosingPaise = openingBalancePaise + totalCreditsPaise - totalDebitsPaise;
         reconciliationDeltaPaise = closingBalancePaise - expectedClosingPaise;
-        if (reconciliationDeltaPaise === 0n) {
-          openingClosingCheck = {
-            status: 'passed',
-            reason: 'Opening balance + total credits - total debits equals closing balance exactly (delta 0.00).',
-            openingBalance: paiseToDecimalString(openingBalancePaise),
-            closingBalance: paiseToDecimalString(closingBalancePaise),
-            expectedClosingBalance: paiseToDecimalString(expectedClosingPaise),
-            delta: '0.00',
-          };
-        } else {
+        if (reconciliationDeltaPaise !== 0n) {
           openingClosingCheck = {
             status: 'failed',
             reason: `Opening + credits - debits differs from closing balance by ${paiseToDecimalString(reconciliationDeltaPaise)}.`,
             openingBalance: paiseToDecimalString(openingBalancePaise),
             closingBalance: paiseToDecimalString(closingBalancePaise),
+            openingSource,
+            closingSource,
+            closingBalanceSource,
+            clearBalance: clearBalanceDecimal,
+            tailIndependentlyVerified,
+            tailVerificationNote,
+            openingVerificationNote,
             expectedClosingBalance: paiseToDecimalString(expectedClosingPaise),
             delta: paiseToDecimalString(reconciliationDeltaPaise),
+          };
+        } else if (closingSource !== 'printed') {
+          const notes = [];
+          if (openingVerificationNote) notes.push(openingVerificationNote);
+          if (tailVerificationNote) notes.push(tailVerificationNote);
+          const noteSuffix = notes.length > 0 ? `; ${notes.join('; ')}` : '';
+          openingClosingCheck = {
+            status: 'not_verifiable',
+            reason: `Closing balance was derived (${closingSource}) and does not independently confirm statement end${noteSuffix}.`,
+            openingBalance: paiseToDecimalString(openingBalancePaise),
+            closingBalance: paiseToDecimalString(closingBalancePaise),
+            openingSource,
+            closingSource,
+            closingBalanceSource,
+            clearBalance: clearBalanceDecimal,
+            tailIndependentlyVerified,
+            tailVerificationNote,
+            openingVerificationNote,
+            expectedClosingBalance: paiseToDecimalString(expectedClosingPaise),
+            delta: '0.00',
+          };
+        } else if (openingSource === 'derived') {
+          openingClosingCheck = {
+            status: 'passed',
+            reason: 'Printed closing balance matches running chain totals (delta 0.00); opening balance derived (first row amount not independently confirmed).',
+            openingBalance: paiseToDecimalString(openingBalancePaise),
+            closingBalance: paiseToDecimalString(closingBalancePaise),
+            openingSource,
+            closingSource,
+            closingBalanceSource,
+            clearBalance: clearBalanceDecimal,
+            tailIndependentlyVerified,
+            tailVerificationNote,
+            openingVerificationNote,
+            expectedClosingBalance: paiseToDecimalString(expectedClosingPaise),
+            delta: '0.00',
+          };
+        } else {
+          openingClosingCheck = {
+            status: 'passed',
+            reason: 'Printed opening balance + total credits - total debits equals printed closing balance exactly (delta 0.00).',
+            openingBalance: paiseToDecimalString(openingBalancePaise),
+            closingBalance: paiseToDecimalString(closingBalancePaise),
+            openingSource,
+            closingSource,
+            closingBalanceSource,
+            clearBalance: clearBalanceDecimal,
+            tailIndependentlyVerified,
+            tailVerificationNote,
+            openingVerificationNote,
+            expectedClosingBalance: paiseToDecimalString(expectedClosingPaise),
+            delta: '0.00',
           };
         }
       }
@@ -489,7 +598,11 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
   }
 
   // -------------------------------------------------------------------------
-  // Aggregate Honest Statement Reconciliation Verdict
+  // Aggregate Honest 4-Tier Statement Reconciliation Verdict
+  //   1. mismatch: any check failed
+  //   2. verified: continuous chain (or 1-row exact printed open+close match) + printed closing matches
+  //   3. chain_verified: continuous chain on every row, but no printed closing confirms statement end
+  //   4. not_verifiable: no balance column or chain cannot be evaluated
   // -------------------------------------------------------------------------
   const checkStatuses = [
     rowValidityCheck.status,
@@ -499,11 +612,26 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
     summaryCrossCheck.status,
   ];
 
+  const singleRowPrintedExact =
+    evaluatedRows.length === 1 &&
+    openingSource === 'printed' &&
+    closingSource === 'printed' &&
+    openingClosingCheck.status === 'passed' &&
+    evaluatedRows[0].balanceAfterPaise !== null &&
+    closingBalancePaise !== null &&
+    evaluatedRows[0].balanceAfterPaise === closingBalancePaise;
+
   let reconciliationStatus;
   if (checkStatuses.includes('failed')) {
     reconciliationStatus = 'mismatch';
-  } else if (openingClosingCheck.status === 'passed') {
+  } else if (
+    closingSource === 'printed' &&
+    openingClosingCheck.status === 'passed' &&
+    (runningBalanceCheck.status === 'passed' || singleRowPrintedExact)
+  ) {
     reconciliationStatus = 'verified';
+  } else if (runningBalanceCheck.status === 'passed') {
+    reconciliationStatus = 'chain_verified';
   } else {
     reconciliationStatus = 'not_verifiable';
   }
@@ -528,6 +656,13 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
     openingBalanceDecimal: openingBalancePaise !== null ? paiseToDecimalString(openingBalancePaise) : null,
     closingBalancePaise,
     closingBalanceDecimal: closingBalancePaise !== null ? paiseToDecimalString(closingBalancePaise) : null,
+    openingSource,
+    closingSource,
+    closingBalanceSource,
+    clearBalanceDecimal,
+    tailIndependentlyVerified,
+    tailVerificationNote,
+    openingVerificationNote,
     reconciliationDeltaPaise,
     reconciliationDeltaDecimal:
       reconciliationDeltaPaise !== null ? paiseToDecimalString(reconciliationDeltaPaise) : null,
@@ -537,6 +672,13 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
     reconciliationStatus,
     reconciliationDetails: {
       reconciliationStatus,
+      openingSource,
+      closingSource,
+      closingBalanceSource,
+      clearBalance: clearBalanceDecimal,
+      tailIndependentlyVerified,
+      tailVerificationNote,
+      openingVerificationNote,
       checks: {
         row_validity: rowValidityCheck,
         period_coverage: periodCheck,

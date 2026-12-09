@@ -132,6 +132,12 @@ function formatPreviewStatement(row) {
     statementMonths: Array.isArray(row.statement_months) ? row.statement_months : [],
     openingBalance: row.opening_balance !== null && row.opening_balance !== undefined ? String(row.opening_balance) : null,
     closingBalance: row.closing_balance !== null && row.closing_balance !== undefined ? String(row.closing_balance) : null,
+    openingSource: row.reconciliation_details?.openingSource || null,
+    closingSource: row.reconciliation_details?.closingSource || null,
+    tailIndependentlyVerified:
+      row.reconciliation_details?.tailIndependentlyVerified ?? null,
+    tailVerificationNote: row.reconciliation_details?.tailVerificationNote || null,
+    openingVerificationNote: row.reconciliation_details?.openingVerificationNote || null,
     totalCredits: row.total_credits !== null && row.total_credits !== undefined ? String(row.total_credits) : '0.00',
     totalDebits: row.total_debits !== null && row.total_debits !== undefined ? String(row.total_debits) : '0.00',
     reconciliationStatus: row.reconciliation_status || 'unverified',
@@ -581,6 +587,7 @@ async function extractStatementForUser(userId, statementId, { password = null } 
     const errCode = String(pyResp?.error || 'EXTRACTION_FAILED').slice(0, 64);
     const errMsg = String(pyResp?.message || 'Failed to extract statement.').slice(0, 255);
     const httpStatus = Number(pyResp?.statusCode) >= 400 ? Number(pyResp.statusCode) : 502;
+    const errDetails = pyResp?.details?.details || undefined;
 
     if (errCode === 'CONNECTION_FAILED' || errCode === 'REQUEST_TIMEOUT') {
       throw new StatementExtractionServiceError(
@@ -600,7 +607,7 @@ async function extractStatementForUser(userId, statementId, { password = null } 
       [validId, userId, errCode, errMsg]
     );
     await recalculateImportJobForExtraction(pool, userId, stmt.import_job_id);
-    throw new StatementExtractionServiceError(errCode, errMsg, httpStatus);
+    throw new StatementExtractionServiceError(errCode, errMsg, httpStatus, errDetails);
   }
 
   const pyData = pyResp.data;
@@ -891,6 +898,8 @@ async function extractStatementForUser(userId, statementId, { password = null } 
     message:
       accuracy.reconciliationStatus === 'verified'
         ? 'Statement extracted and verified successfully (read-only preview; not posted to ledger).'
+        : accuracy.reconciliationStatus === 'chain_verified'
+        ? 'Statement extracted with continuous running balance chain (tail not independently verified; review before posting).'
         : 'Statement extracted for read-only review (check verification details before continuing).',
     statement: preview.statement,
     preview,

@@ -99,6 +99,12 @@ function formatPublicStatement(row, pages = []) {
       row.closing_balance !== null && row.closing_balance !== undefined
         ? String(row.closing_balance)
         : null,
+    openingSource: row.reconciliation_details?.openingSource || null,
+    closingSource: row.reconciliation_details?.closingSource || null,
+    tailIndependentlyVerified:
+      row.reconciliation_details?.tailIndependentlyVerified ?? null,
+    tailVerificationNote: row.reconciliation_details?.tailVerificationNote || null,
+    openingVerificationNote: row.reconciliation_details?.openingVerificationNote || null,
     totalCredits:
       row.total_credits !== null && row.total_credits !== undefined
         ? String(row.total_credits)

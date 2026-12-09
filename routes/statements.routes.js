@@ -377,7 +377,10 @@ function createStatementsRouter({ uploadMaxPerWindow = 40, actionMaxPerWindow = 
   // POST /api/statements/:id/post (Phase 4B - Atomic all-or-nothing posting to segregation)
   router.post('/:id/post', actionLimiter, async (req, res) => {
     try {
-      const result = await postStatementToLedgerForUser(req.user.id, req.params.id);
+      const acknowledgeChainVerified = req.body?.acknowledgeChainVerified === true;
+      const result = await postStatementToLedgerForUser(req.user.id, req.params.id, {
+        acknowledgeChainVerified,
+      });
       return res.status(200).json({
         success: true,
         ledgerPosted: true,
