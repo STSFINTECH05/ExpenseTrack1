@@ -890,6 +890,125 @@ async function runTests() {
     assertClose2(aiYearly.summary.totalExpenses, 25300.75, 'Q3d AI yearly totalExpense');
     console.log('  ✔ Zero-refund regression: dashboard summary & all AI service methods match identically.');
 
+    // -----------------------------------------------------------------------
+    // TEST (k): Phase 4B Delete Guard (409), Undo->Delete with Edited & Refund Rows, Unposted Delete
+    // -----------------------------------------------------------------------
+    console.log('▶ [TEST k] Delete guard (409), Undo->Delete (with edited + refund rows), unposted delete...');
+    // 1. Delete unposted statement (rbStmtId) succeeds cleanly
+    const delUnpostedRes = await clientC.req(`/api/statements/${rbStmtId}`, { method: 'DELETE' });
+    assert.strictEqual(delUnpostedRes.status, 200, 'Deleting an unposted extracted statement must succeed');
+    const rbStmtAfter = await pool.query('SELECT COUNT(*)::int AS c FROM statement_files WHERE id = $1;', [rbStmtId]);
+    assert.strictEqual(rbStmtAfter.rows[0].c, 0);
+
+    // 2. Post a statement with internal refund_of_segregation_id AND edit a posted row + link an external refund
+    const delGuardCsv = [
+      'Opening Balance: 10000.00',
+      'Txn Date,Narration,Chq./Ref.No.,Withdrawal Amt.,Deposit Amt.,Closing Balance',
+      '05/08/2026,UPI/DR/5001/AMAZON/amazon@ybl/Order,DG1,1200.00,,8800.00',
+      '07/08/2026,UPI/CR/5002/AMAZON/amazon@ybl/REFUND ORDER,DG2,,600.00,9400.00',
+      '09/08/2026,UPI/DR/5003/SWIGGY/swiggy@ybl/Lunch,DG3,300.00,,9100.00',
+      'Closing Balance: 9100.00',
+    ].join('\n');
+    const { stmtId: dgStmtId } = await uploadAndExtractFile(clientC, {
+      bankAccountId: acctC.id,
+      filenameOverride: 'delete_guard_with_refund_and_edit.csv',
+      bufferOverride: Buffer.from(delGuardCsv, 'utf8'),
+    });
+    const dgClass = (await clientC.req(`/api/statements/${dgStmtId}/classify`, { method: 'POST', body: {} })).body.preview;
+    const dgRefundEr = dgClass.rows.find((r) => r.suggestedType === 'refund');
+    assert.ok(dgRefundEr, 'Internal refund row should be matched');
+    assert.ok(dgRefundEr.refundOfExtractedRowId, 'Internal refund should link to purchase extracted row');
+    if (dgRefundEr.needsReview) {
+      await clientC.req(`/api/statements/${dgStmtId}/rows/${dgRefundEr.id}`, {
+        method: 'PATCH',
+        body: { confirmRow: true },
+      });
+    }
+    const dgPostRes = await clientC.req(`/api/statements/${dgStmtId}/post`, { method: 'POST', body: {} });
+    assert.strictEqual(dgPostRes.status, 200);
+    assert.strictEqual(dgPostRes.body.data.rowsPosted, 3);
+
+    // Edit one posted row after posting (is_user_edited = TRUE) and verify internal refund_of_segregation_id is set
+    const dgSegRes = await pool.query(
+      `SELECT id, refund_of_segregation_id FROM segregation WHERE user_id = $1 AND source_statement_id = $2 ORDER BY date ASC, id ASC;`,
+      [userC.id, dgStmtId]
+    );
+    assert.strictEqual(dgSegRes.rows.length, 3);
+    const dgPurchaseSegId = dgSegRes.rows[0].id;
+    assert.strictEqual(dgSegRes.rows[1].refund_of_segregation_id, dgPurchaseSegId);
+
+    const dgEditRes = await clientC.req(`/api/segregation/${dgSegRes.rows[2].id}`, {
+      method: 'PUT',
+      body: { name: 'Swiggy Edited After Post', amount: 300, type: 'additional_expense', category: 'Food & Dining', date: '2026-08-09' },
+    });
+    assert.strictEqual(dgEditRes.status, 200);
+
+    // Capture encrypted file path to verify 409 leaves DB & storage untouched
+    const dgMetaRes = await pool.query('SELECT storage_rel_path FROM statement_files WHERE id = $1;', [dgStmtId]);
+    const dgEncPath = path.join(TEST_STORAGE_ROOT, dgMetaRes.rows[0].storage_rel_path);
+    assert.ok(fs.existsSync(dgEncPath), 'Encrypted file must exist before delete');
+
+    // Attempt DELETE while posted -> MUST return 409 STATEMENT_HAS_POSTED_ROWS with exact message & zero changes
+    const blockedDelRes = await clientC.req(`/api/statements/${dgStmtId}`, { method: 'DELETE' });
+    assert.strictEqual(blockedDelRes.status, 409);
+    assert.strictEqual(blockedDelRes.body.error, 'STATEMENT_HAS_POSTED_ROWS');
+    assert.strictEqual(
+      blockedDelRes.body.message,
+      'This statement was posted to your ledger. Undo the import first, then delete it.'
+    );
+    assert.strictEqual(blockedDelRes.body.details?.postedRowsCount, 3);
+    assert.strictEqual(blockedDelRes.body.details?.canUndo, true);
+    assert.ok(fs.existsSync(dgEncPath), 'Encrypted file must remain intact after 409 delete guard');
+
+    const intactCheck = await pool.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM statement_files WHERE id = $1) AS stmt_count,
+         (SELECT COUNT(*)::int FROM extracted_rows WHERE statement_file_id = $1) AS er_count,
+         (SELECT COUNT(*)::int FROM segregation WHERE source_statement_id = $1) AS seg_count;`,
+      [dgStmtId]
+    );
+    assert.deepStrictEqual(intactCheck.rows[0], { stmt_count: 1, er_count: 3, seg_count: 3 });
+
+    // Undo import (handles edited row & internal refund_of_segregation_id) -> then DELETE succeeds cleanly
+    const dgUndoPrev = await clientC.req(`/api/statements/${dgStmtId}/undo-preview`);
+    assert.strictEqual(dgUndoPrev.status, 200);
+    assert.strictEqual(dgUndoPrev.body.data.canUndo, true);
+    assert.strictEqual(dgUndoPrev.body.data.rowsToRemove, 3);
+    assert.strictEqual(dgUndoPrev.body.data.editedAfterPostingCount, 1);
+
+    const dgUndoRes = await clientC.req(`/api/statements/${dgStmtId}/undo`, {
+      method: 'POST',
+      body: { confirm: true },
+    });
+    assert.strictEqual(dgUndoRes.status, 200);
+    assert.strictEqual(dgUndoRes.body.data.rowsRemoved, 3);
+
+    const dgDeleteRes = await clientC.req(`/api/statements/${dgStmtId}`, { method: 'DELETE' });
+    assert.strictEqual(dgDeleteRes.status, 200);
+    assert.ok(!fs.existsSync(dgEncPath), 'Encrypted file must be removed after Undo -> Delete');
+
+    const postDelCheck = await pool.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM statement_files WHERE id = $1) AS stmt_count,
+         (SELECT COUNT(*)::int FROM extracted_rows WHERE statement_file_id = $1) AS er_count,
+         (SELECT COUNT(*)::int FROM statement_pages WHERE statement_file_id = $1) AS pages_count,
+         (SELECT COUNT(*)::int FROM statement_transaction_witnesses WHERE statement_file_id = $1) AS wit_count,
+         (SELECT COUNT(*)::int FROM segregation WHERE source_statement_id = $1) AS seg_count,
+         (SELECT COUNT(*)::int FROM pg_trigger
+          WHERE tgrelid IN ('segregation'::regclass, 'extracted_rows'::regclass)
+            AND tgname LIKE 'trg_verify%' AND tgenabled = 'O') AS active_triggers;`,
+      [dgStmtId]
+    );
+    assert.deepStrictEqual(postDelCheck.rows[0], {
+      stmt_count: 0,
+      er_count: 0,
+      pages_count: 0,
+      wit_count: 0,
+      seg_count: 0,
+      active_triggers: 2,
+    });
+    console.log('  ✔ 409 delete guard, Undo->Delete (with edited + refund rows), unposted delete & integrity triggers verified.');
+
     console.log('\n========================================================================');
     console.log('🎉 ALL PHASE 4B LEDGER POSTING, REFUND NETTING & UNDO TESTS PASSED!');
     console.log('========================================================================\n');

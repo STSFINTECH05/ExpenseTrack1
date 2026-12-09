@@ -1159,9 +1159,10 @@ async function deleteStatementForUser(userId, statementId) {
     await client.query('BEGIN');
 
     const stmtRes = await client.query(
-      `SELECT id, import_job_id, storage_rel_path
+      `SELECT id, import_job_id, storage_rel_path, status, row_count_confirmed, last_posted_import_job_id
        FROM statement_files
-       WHERE id = $1 AND user_id = $2;`,
+       WHERE id = $1 AND user_id = $2
+       FOR UPDATE;`,
       [validId, userId]
     );
     if (stmtRes.rows.length === 0) {
@@ -1169,6 +1170,49 @@ async function deleteStatementForUser(userId, statementId) {
     }
 
     const stmt = stmtRes.rows[0];
+
+    const postedCheckRes = await client.query(
+      `SELECT
+         (
+           SELECT COUNT(*)::int
+           FROM extracted_rows
+           WHERE statement_file_id = $1
+             AND user_id = $2
+             AND posted_segregation_id IS NOT NULL
+         ) AS posted_extracted_count,
+         (
+           SELECT COUNT(*)::int
+           FROM segregation s
+           WHERE s.user_id = $2
+             AND (
+               s.source_statement_id = $1
+               OR s.source_extracted_row_id IN (
+                 SELECT er.id
+                 FROM extracted_rows er
+                 WHERE er.statement_file_id = $1
+                   AND er.user_id = $2
+               )
+             )
+         ) AS posted_segregation_count;`,
+      [validId, userId]
+    );
+    const postedExtractedCount = Number(postedCheckRes.rows[0]?.posted_extracted_count || 0);
+    const postedSegregationCount = Number(postedCheckRes.rows[0]?.posted_segregation_count || 0);
+    const postedRowsCount = Math.max(postedExtractedCount, postedSegregationCount);
+
+    if (postedRowsCount > 0) {
+      throw new StatementUploadServiceError(
+        'STATEMENT_HAS_POSTED_ROWS',
+        'This statement was posted to your ledger. Undo the import first, then delete it.',
+        409,
+        {
+          postedRowsCount,
+          canUndo: true,
+          lastPostedImportJobId: stmt.last_posted_import_job_id || null,
+        }
+      );
+    }
+
     const pagesRes = await client.query(
       `SELECT storage_rel_path
        FROM statement_pages
