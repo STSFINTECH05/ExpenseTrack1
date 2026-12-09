@@ -321,9 +321,15 @@ async function runTests() {
     // -----------------------------------------------------------------------
     console.log('▶ [TEST a] Combined CSV (248 rows), resolve review rows, dry-run preview & post...');
     const combinedCsvPath = path.join(SAMPLES_ROOT, 'B_single_file', 'SampleBank_5566_2026-01_to_2026-11.csv');
+    const rawCombinedCsvText = fs.readFileSync(combinedCsvPath, 'utf8').trimEnd();
+    const combinedCsvWithBannerBuf = Buffer.from(
+      `Opening Balance: 40000.00\n${rawCombinedCsvText}\nClosing Balance: 129588.27\n`,
+      'utf8'
+    );
     const { stmtId: csvStmtId } = await uploadAndExtractFile(clientA, {
       bankAccountId: acctA.id,
-      filePath: combinedCsvPath,
+      filenameOverride: 'SampleBank_5566_2026-01_to_2026-11.csv',
+      bufferOverride: combinedCsvWithBannerBuf,
     });
     let csvPrev = (await clientA.req(`/api/statements/${csvStmtId}/classify`, { method: 'POST', body: {} })).body.preview;
     assert.strictEqual(csvPrev.rows.length, 248);
@@ -411,7 +417,7 @@ async function runTests() {
     const csvBuf = fs.readFileSync(combinedCsvPath);
     const fdDup = new FormData();
     fdDup.append('bankAccountId', acctA.id);
-    fdDup.append('files', new Blob([csvBuf], { type: 'text/csv' }), 'copy_same.csv');
+    fdDup.append('files', new Blob([combinedCsvWithBannerBuf], { type: 'text/csv' }), 'copy_same.csv');
     const dupUploadRes = await clientA.req('/api/statements/upload', { method: 'POST', body: fdDup });
     assert.strictEqual(dupUploadRes.status, 409, 'Uploading byte-identical file twice rejected with 409');
 
@@ -488,8 +494,10 @@ async function runTests() {
 
     // Create another statement with a refund linked to that posted Amazon row to test external refund unlinking on Undo
     const extRefundCsv = [
+      'Opening Balance: 102294.69',
       'Txn Date,Narration,Chq./Ref.No.,Withdrawal Amt.,Deposit Amt.,Closing Balance',
       '12/05/2026,NEFT CR-AMAZON REFUND EXTRA,REF999999,,500.00,102794.69',
+      'Closing Balance: 102794.69',
     ].join('\n');
     const { stmtId: extRefStmtId } = await uploadAndExtractFile(clientA, {
       bankAccountId: acctA.id,
@@ -608,7 +616,7 @@ async function runTests() {
     const { stmtId: sciVsPdfStmtId } = await uploadAndExtractFile(clientB, {
       bankAccountId: acctB.id,
       filenameOverride: 'SampleBank_5566_2026_blank_and_sci_ref_vs_pdf.csv',
-      bufferOverride: Buffer.from(modifiedLines.join('\n'), 'utf8'),
+      bufferOverride: Buffer.from(`Opening Balance: 40000.00\n${modifiedLines.join('\n').trimEnd()}\nClosing Balance: 129588.27\n`, 'utf8'),
     });
     await clientB.req(`/api/statements/${sciVsPdfStmtId}/classify`, { method: 'POST', body: {} });
     const sciVsPdfPrev = (await clientB.req(`/api/statements/${sciVsPdfStmtId}/post-preview`)).body.data;
@@ -630,10 +638,12 @@ async function runTests() {
       body: { bankName: 'Test Bank', accountLast4: '9900', accountType: 'savings' },
     })).body.data;
     const negRefundCsv = [
+      'Opening Balance: 10000.00',
       'Txn Date,Narration,Chq./Ref.No.,Withdrawal Amt.,Deposit Amt.,Closing Balance',
       '05/04/2026,UPI/DR/1001/AMAZON/amazon@ybl/Order,R1,1000.00,,9000.00',
       '10/05/2026,UPI/CR/1002/AMAZON/amazon@ybl/REFUND ORDER,R2,,1500.00,10500.00',
       '12/05/2026,UPI/DR/1003/SWIGGY/swiggy@ybl/Lunch,R3,400.00,,10100.00',
+      'Closing Balance: 10100.00',
     ].join('\n');
     const { stmtId: negStmtId } = await uploadAndExtractFile(clientC, {
       bankAccountId: acctC.id,
@@ -689,19 +699,72 @@ async function runTests() {
     });
     const nvClass = (await clientC.req(`/api/statements/${nvStmtId}/classify`, { method: 'POST', body: {} })).body.preview;
     assert.strictEqual(nvClass.statement.reconciliationStatus, 'not_verifiable');
+    assert.strictEqual(nvClass.statement.tailVerificationNote, 'tail not independently verified');
     const nvPostRes = await clientC.req(`/api/statements/${nvStmtId}/post`, { method: 'POST', body: {} });
     assert.strictEqual(nvPostRes.status, 409);
     assert.strictEqual(nvPostRes.body.error, 'STATEMENT_NOT_VERIFIED');
-    console.log('  ✔ Broken March CSV (mismatch) & no-balance CSV (not_verifiable) blocked with 409 STATEMENT_NOT_VERIFIED.');
+
+    // Derived-only opening/closing (running balance continuous, no printed closing) -> chain_verified!
+    // Blocked until explicit acknowledgement ("I checked the last transaction") is sent, then posts cleanly.
+    const derivedOnlyCsv = [
+      'Txn Date,Narration,Chq./Ref.No.,Withdrawal Amt.,Deposit Amt.,Closing Balance',
+      '05/06/2026,UPI/DR/2001/SWIGGY/swiggy@ybl/Lunch,D1,300.00,,9700.00',
+      '06/06/2026,UPI/DR/2002/ZOMATO/zomato@ybl/Dinner,D2,200.00,,9500.00',
+    ].join('\n');
+    const { stmtId: derStmtId } = await uploadAndExtractFile(clientC, {
+      bankAccountId: acctC.id,
+      filenameOverride: 'derived_only_chain_verified.csv',
+      bufferOverride: Buffer.from(derivedOnlyCsv, 'utf8'),
+    });
+    const derClass = (await clientC.req(`/api/statements/${derStmtId}/classify`, { method: 'POST', body: {} })).body.preview;
+    assert.strictEqual(derClass.statement.reconciliationStatus, 'chain_verified');
+    assert.strictEqual(derClass.statement.openingSource, 'derived');
+    assert.strictEqual(derClass.statement.closingSource, 'derived');
+    assert.strictEqual(derClass.statement.tailIndependentlyVerified, false);
+    assert.strictEqual(derClass.statement.tailVerificationNote, 'tail not independently verified');
+    assert.strictEqual(
+      derClass.statement.openingVerificationNote,
+      'first row amount not independently confirmed'
+    );
+
+    const derPostPrev = (await clientC.req(`/api/statements/${derStmtId}/post-preview`)).body.data;
+    assert.strictEqual(derPostPrev.reconciliationStatus, 'chain_verified');
+    assert.strictEqual(derPostPrev.canPost, true);
+    assert.strictEqual(derPostPrev.requiresChainAcknowledgement, true);
+    assert.strictEqual(derPostPrev.chainAcknowledgementLabel, 'I checked the last transaction');
+    assert.strictEqual(derPostPrev.tailVerificationNote, 'tail not independently verified');
+
+    const derPostNoAck = await clientC.req(`/api/statements/${derStmtId}/post`, { method: 'POST', body: {} });
+    assert.strictEqual(derPostNoAck.status, 409);
+    assert.strictEqual(derPostNoAck.body.error, 'CHAIN_ACKNOWLEDGEMENT_REQUIRED');
+
+    const derPostWithAck = await clientC.req(`/api/statements/${derStmtId}/post`, {
+      method: 'POST',
+      body: { acknowledgeChainVerified: true },
+    });
+    assert.strictEqual(derPostWithAck.status, 200);
+    assert.strictEqual(derPostWithAck.body.data.rowsPosted, 2);
+
+    const derAudit = await pool.query(
+      `SELECT details FROM statement_import_audit WHERE statement_file_id = $1 AND action = 'post' ORDER BY created_at DESC LIMIT 1;`,
+      [derStmtId]
+    );
+    assert.strictEqual(derAudit.rows[0].details.reconciliationStatus, 'chain_verified');
+    assert.strictEqual(derAudit.rows[0].details.acknowledgedChainVerified, true);
+
+    await clientC.req(`/api/statements/${derStmtId}/undo`, { method: 'POST', body: { confirm: true } });
+    console.log('  ✔ Broken March CSV (mismatch) & no-balance (not_verifiable) blocked 409; chain_verified gated by acknowledgement tick.');
 
     // -----------------------------------------------------------------------
     // TEST (Rule 2): Skipped review row -> post remaining -> unskip & resolve -> post rest -> undo
     // -----------------------------------------------------------------------
     console.log('▶ [RULE 2] Skip 1 review row -> post (partially_confirmed) -> unskip & post remaining -> undo...');
     const skipCsv = [
+      'Opening Balance: 10000.00',
       'Txn Date,Narration,Chq./Ref.No.,Withdrawal Amt.,Deposit Amt.,Closing Balance',
       '05/06/2026,UPI/DR/2001/SWIGGY/swiggy@ybl/Lunch,S1,300.00,,9700.00',
       '06/06/2026,UPI/DR/2002/UNKNOWN SHOP XYZ/xyz@ybl,S2,450.00,,9250.00',
+      'Closing Balance: 9250.00',
     ].join('\n');
     const { stmtId: skipStmtId } = await uploadAndExtractFile(clientC, {
       bankAccountId: acctC.id,
@@ -762,9 +825,11 @@ async function runTests() {
     // -----------------------------------------------------------------------
     console.log('▶ [TEST j] Atomic rollback on mid-transaction failure...');
     const rollbackCsv = [
+      'Opening Balance: 10000.00',
       'Txn Date,Narration,Chq./Ref.No.,Withdrawal Amt.,Deposit Amt.,Closing Balance',
       '01/07/2026,UPI/DR/3001/SWIGGY/swiggy@ybl,RB1,250.00,,9750.00',
       '02/07/2026,UPI/DR/3002/ZOMATO/zomato@ybl,RB2,350.00,,9400.00',
+      'Closing Balance: 9400.00',
     ].join('\n');
     const { stmtId: rbStmtId } = await uploadAndExtractFile(clientC, {
       bankAccountId: acctC.id,

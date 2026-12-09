@@ -512,8 +512,12 @@ async function runTests() {
     assert.strictEqual(tsvXlsExt.status, 200);
     const tsvPrev = tsvXlsExt.body.preview;
     assert.strictEqual(tsvPrev.statement.extractionMethod, 'xls_tsv');
-    // Missing opening/closing/running/period -> MUST honestly say not_verifiable!
+    // Missing opening/closing/running/period -> MUST honestly say not_verifiable & tail not independently verified!
     assert.strictEqual(tsvPrev.statement.reconciliationStatus, 'not_verifiable');
+    assert.strictEqual(tsvPrev.statement.openingSource, 'none');
+    assert.strictEqual(tsvPrev.statement.closingSource, 'none');
+    assert.strictEqual(tsvPrev.statement.tailIndependentlyVerified, false);
+    assert.strictEqual(tsvPrev.statement.tailVerificationNote, 'tail not independently verified');
     assert.strictEqual(tsvPrev.statement.reconciliationDetails.checks.row_validity.status, 'passed');
     assert.strictEqual(tsvPrev.statement.reconciliationDetails.checks.period_coverage.status, 'not_verifiable');
     assert.strictEqual(tsvPrev.statement.reconciliationDetails.checks.running_balance_continuity.status, 'not_verifiable');
@@ -525,6 +529,73 @@ async function runTests() {
       mismatches: 0,
       status: tsvPrev.statement.reconciliationStatus,
     });
+
+    // CSV with running balances ONLY (no printed opening/closing) -> chain_verified with tail note!
+    const derivedOnlyCsv = Buffer.from(
+      [
+        'Txn Date,Narration,Debit,Credit,Balance',
+        '01/06/2026,Salary Payout,,20000.00,30000.00',
+        '02/06/2026,Grocery Store,500.00,,29500.00',
+      ].join('\n'),
+      'utf8'
+    );
+    const derUp = await uploadSingleFile(clientA, {
+      bankAccountId,
+      filenameOverride: undefined,
+      filename: 'csv_derived_only.csv',
+      buffer: derivedOnlyCsv,
+      mimeType: 'text/csv',
+    });
+    assert.strictEqual(derUp.status, 202);
+    const derExt = await clientA.req(`/api/statements/${derUp.body.statements[0].id}/extract`, {
+      method: 'POST',
+      body: {},
+    });
+    assert.strictEqual(derExt.status, 200);
+    const derPrev = derExt.body.preview;
+    assert.strictEqual(derPrev.statement.reconciliationStatus, 'chain_verified');
+    assert.strictEqual(derPrev.statement.openingSource, 'derived');
+    assert.strictEqual(derPrev.statement.closingSource, 'derived');
+    assert.strictEqual(derPrev.statement.tailIndependentlyVerified, false);
+    assert.strictEqual(derPrev.statement.tailVerificationNote, 'tail not independently verified');
+    assert.strictEqual(
+      derPrev.statement.openingVerificationNote,
+      'first row amount not independently confirmed'
+    );
+    assert.strictEqual(derPrev.statement.reconciliationDetails.checks.running_balance_continuity.status, 'passed');
+    assert.strictEqual(derPrev.statement.reconciliationDetails.checks.opening_closing_reconciliation.status, 'not_verifiable');
+
+    // CSV with derived opening + printed Clear Balance closing + continuous chain -> verified!
+    const derivedOpenPrintedCloseCsv = Buffer.from(
+      [
+        'Txn Date,Narration,Debit,Credit,Balance',
+        '01/06/2026,Salary Payout,,20000.00,30000.00',
+        '02/06/2026,Grocery Store,500.00,,29500.00',
+        'Clear Balance: 29500.00',
+      ].join('\n'),
+      'utf8'
+    );
+    const derOpenUp = await uploadSingleFile(clientA, {
+      bankAccountId,
+      filename: 'csv_derived_open_printed_close.csv',
+      buffer: derivedOpenPrintedCloseCsv,
+      mimeType: 'text/csv',
+    });
+    assert.strictEqual(derOpenUp.status, 202);
+    const derOpenExt = await clientA.req(`/api/statements/${derOpenUp.body.statements[0].id}/extract`, {
+      method: 'POST',
+      body: {},
+    });
+    assert.strictEqual(derOpenExt.status, 200);
+    const derOpenPrev = derOpenExt.body.preview;
+    assert.strictEqual(derOpenPrev.statement.reconciliationStatus, 'verified');
+    assert.strictEqual(derOpenPrev.statement.openingSource, 'derived');
+    assert.strictEqual(derOpenPrev.statement.closingSource, 'printed');
+    assert.strictEqual(derOpenPrev.statement.tailIndependentlyVerified, true);
+    assert.strictEqual(
+      derOpenPrev.statement.openingVerificationNote,
+      'first row amount not independently confirmed'
+    );
 
     // Unsafe HTML .xls & corrupt plain text .xls rejected clearly
     const unsafeXlsUp = await uploadSingleFile(clientA, {
