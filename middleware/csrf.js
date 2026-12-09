@@ -1,4 +1,8 @@
 const crypto = require('crypto');
+const {
+  verifyAuthToken,
+  extractBearerToken,
+} = require('../utils/authToken');
 
 /**
  * Generates a cryptographically secure 32-byte CSRF token (64 hex characters)
@@ -11,9 +15,10 @@ function createCsrfToken() {
  * CSRF Protection Middleware
  * - Allows safe HTTP methods (GET, HEAD, OPTIONS) without CSRF validation.
  * - Exempts initial public authentication endpoints so sessions and tokens can be established.
- * - Requires and strictly validates matching CSRF tokens for state-changing methods
+ * - Allows requests carrying a valid Authorization: Bearer <jwt> header (immune to ambient cookie CSRF,
+ *   required when browsers like Safari/iOS block cross-origin session cookies).
+ * - Requires and strictly validates matching CSRF tokens for cookie-session state-changing methods
  *   (POST, PUT, PATCH, DELETE) against the session-stored token.
- * - Rejects missing session tokens, missing headers, length mismatches, and invalid tokens with 403 Forbidden.
  */
 function csrfProtection(req, res, next) {
   const safeMethods = ['GET', 'HEAD', 'OPTIONS'];
@@ -37,7 +42,16 @@ function csrfProtection(req, res, next) {
     return next();
   }
 
-  // 3. State-changing methods require an existing session CSRF token
+  // 3. Bearer JWT requests use explicit Authorization headers (not ambient cookies)
+  const bearerToken = extractBearerToken(req);
+  if (bearerToken) {
+    const decoded = verifyAuthToken(bearerToken);
+    if (decoded && (decoded.id || decoded.userId)) {
+      return next();
+    }
+  }
+
+  // 4. State-changing cookie-session methods require an existing session CSRF token
   const sessionToken = req.session?.csrfToken;
 
   if (!sessionToken || typeof sessionToken !== 'string') {
@@ -48,7 +62,7 @@ function csrfProtection(req, res, next) {
     });
   }
 
-  // 4. Retrieve CSRF token from request header (case-insensitive via req.get)
+  // 5. Retrieve CSRF token from request header (case-insensitive via req.get)
   const requestToken = req.get('X-CSRF-Token') || req.headers['x-csrf-token'];
 
   if (!requestToken || typeof requestToken !== 'string') {
@@ -59,7 +73,7 @@ function csrfProtection(req, res, next) {
     });
   }
 
-  // 5. Validate buffer lengths and perform constant-time comparison
+  // 6. Validate buffer lengths and perform constant-time comparison
   const expected = Buffer.from(sessionToken, 'utf8');
   const received = Buffer.from(requestToken, 'utf8');
 

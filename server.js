@@ -13,6 +13,7 @@ const authRoutes = require('./routes/auth.routes');
 const splitsRoutes = require('./routes/splits.routes');
 const aiRoutes = require('./routes/ai.routes');
 const aiMicroserviceRoutes = require('./routes/aiMicroservice.routes');
+<<<<<<< HEAD
 const statementsRoutes = require('./routes/statements.routes');
 const { bankAccountsRouter } = require('./routes/statements.routes');
 const {
@@ -21,6 +22,9 @@ const {
 } = require('./services/statementStorage.service');
 const { getIstTodayString, getIstCurrentTimeString, formatCalendarDate } = require('./utils/istDate');
 const { LINKED_REFUNDS_CTE } = require('./utils/ledgerTotals');
+=======
+const whatsappRoutes = require('./routes/whatsapp.routes');
+>>>>>>> adbbda3943cb80873973b4fc75f09cf06e97a2f3
 
 const isDatabaseConfigured = Boolean(process.env.DATABASE_URL);
 
@@ -92,39 +96,46 @@ const isProduction = process.env.NODE_ENV === 'production';
 app.set('trust proxy', 1);
 
 // Frontend origin allowlist configuration
-// Supports CLIENT_URLS / CLIENT_URL, local dev ports, and Vercel deployments
-const configuredOrigins = (
-  process.env.CLIENT_URLS ||
-  process.env.CLIENT_URL ||
-  'http://localhost:5173,http://localhost:5174,http://localhost:3000,https://expense-track-seven-smoky.vercel.app'
-)
-  .split(',')
-  .map(origin => origin.trim())
-  .filter(Boolean);
+// Supports CORS_ORIGIN, CLIENT_URLS / CLIENT_URL, stsfintech.in domains, Vercel, and local dev ports
+const parseOrigins = (value = '') =>
+  value
+    .split(',')
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
 
-const defaultAllowedOrigins = [
-  'https://expense-track-seven-smoky.vercel.app',
-  'http://localhost:5173',
-  'http://localhost:5174',
-  'http://localhost:3000',
-  'http://127.0.0.1:5173',
-  'http://127.0.0.1:5174',
-  'http://127.0.0.1:3000',
+const envOrigins = [
+  ...parseOrigins(process.env.CORS_ORIGIN || ''),
+  ...parseOrigins(process.env.CLIENT_URLS || ''),
+  ...parseOrigins(process.env.CLIENT_URL || ''),
 ];
 
-const allowedOrigins = Array.from(new Set([...configuredOrigins, ...defaultAllowedOrigins]));
+const allowedOrigins = Array.from(
+  new Set([
+    'https://stsfintech.in',
+    'https://www.stsfintech.in',
+    'https://expense-track-seven-smoky.vercel.app',
+    'http://localhost:5173',
+    'http://localhost:5174',
+    'http://localhost:3000',
+    'http://127.0.0.1:5173',
+    'http://127.0.0.1:5174',
+    'http://127.0.0.1:3000',
+    ...envOrigins,
+  ])
+);
 
 const isOriginAllowed = (origin) => {
   // Allow requests with no origin (like mobile apps, curl, Postman, or same-origin)
   if (!origin) return true;
+  const normalizedOrigin = origin.replace(/\/+$/, '');
   // Direct match against allowlist
-  if (allowedOrigins.includes(origin)) return true;
+  if (allowedOrigins.includes(normalizedOrigin)) return true;
   // Allow all STS Fintech Vercel preview/production domains
-  if (/^https:\/\/.*\.vercel\.app$/.test(origin)) return true;
+  if (/^https:\/\/.*\.vercel\.app$/.test(normalizedOrigin)) return true;
   // In development, allow any localhost, 127.0.0.1, or local LAN/private IP port (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
   if (
     !isProduction &&
-    /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$/.test(origin)
+    /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$/.test(normalizedOrigin)
   ) {
     return true;
   }
@@ -136,7 +147,7 @@ const corsOptions = {
     if (isOriginAllowed(origin)) {
       return callback(null, true);
     }
-    return callback(null, false);
+    return callback(new Error(`CORS blocked for origin: ${origin}`));
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -150,7 +161,7 @@ const corsOptions = {
     'X-User-Id',
     'x-user-email',
     'X-User-Email',
-    'x-auth-user-id'
+    'x-auth-user-id',
   ],
   optionsSuccessStatus: 204,
 };
@@ -181,6 +192,52 @@ app.use(
 );
 
 app.use(express.json({ limit: '1mb' }));
+
+// Populate req.cookies from Cookie header without requiring external middleware
+const { parseCookieHeader } = require('./utils/authToken');
+app.use((req, res, next) => {
+  if (!req.cookies) {
+    req.cookies = parseCookieHeader(req.headers?.cookie);
+  }
+  next();
+});
+
+/**
+ * GET /health & GET /api/health
+ * Fast, zero-DB health check (registered before sessionMiddleware so cold-starts stay instant)
+ */
+app.get(['/health', '/api/health'], (req, res) => {
+  res.status(200).json({
+    ok: true,
+    status: 'healthy',
+    company: COMPANY_NAME,
+    service: 'ExpenseTrack Backend API',
+    timestamp: new Date().toISOString(),
+    uptime: process.uptime(),
+  });
+});
+
+/**
+ * GET /api/warmup
+ * Lightweight public warmup endpoint to wake both Render API and Neon PostgreSQL
+ */
+app.get('/api/warmup', async (req, res) => {
+  let dbReady = false;
+  if (isDatabaseConfigured && pool) {
+    try {
+      await pool.query('SELECT 1');
+      dbReady = true;
+    } catch (err) {
+      console.warn('[STS FINTECH] Warmup DB ping warning:', err.message);
+    }
+  }
+  return res.status(200).json({
+    ok: true,
+    warmed: true,
+    database: isDatabaseConfigured ? (dbReady ? 'connected' : 'waking') : 'offline',
+    timestamp: new Date().toISOString(),
+  });
+});
 
 // Server-side PostgreSQL sessions
 app.use(sessionMiddleware);
@@ -220,6 +277,7 @@ app.use('/api/ai/microservice', aiMicroserviceRoutes);
 // Financial Intelligence & Analytics APIs
 app.use('/api/ai', aiRoutes);
 
+<<<<<<< HEAD
 // Bank Accounts & Encrypted Statement Upload APIs (Phase 2)
 app.use('/api/bank-accounts', bankAccountsRouter);
 app.use('/api/statements', statementsRoutes);
@@ -238,6 +296,10 @@ app.get(['/health', '/api/health'], (req, res) => {
     uptime: process.uptime(),
   });
 });
+=======
+// WhatsApp QR & Reminder APIs
+app.use('/api/whatsapp', whatsappRoutes);
+>>>>>>> adbbda3943cb80873973b4fc75f09cf06e97a2f3
 
 /**
  * =========================================================================
@@ -1107,10 +1169,10 @@ app.use((req, res) => {
 
 // Global Error Handler
 app.use((err, req, res, next) => {
-  if (err.message === 'Origin not allowed by CORS') {
+  if (err.message === 'Origin not allowed by CORS' || err.message?.startsWith('CORS blocked for origin:')) {
     return res.status(403).json({
       success: false,
-      message: 'Origin not allowed by CORS',
+      message: err.message,
       company: COMPANY_NAME,
     });
   }
