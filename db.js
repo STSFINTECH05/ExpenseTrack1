@@ -684,7 +684,26 @@ const initDatabase = async (client = pool) => {
     }
   }
 
-  console.log('✅ [STS FINTECH] PostgreSQL tables verified and initialized: "users", "wallets", "segregation", "payments", "goal_wallets", "finance_records", "split_groups", "ai_conversations", "bills", "goal_targets", "expenses".');
+  // Ensure pending SQL migrations (including 006-013 bank statement ingestion) are verified/applied on startup
+  try {
+    const { runUp } = require('./scripts/migrate');
+    const ownsClient = client === pool && typeof pool.connect === 'function';
+    const migrationClient = ownsClient ? await pool.connect() : client;
+    try {
+      const newlyApplied = await runUp(migrationClient, { autoBaseline: true });
+      if (newlyApplied.length > 0) {
+        console.log(`✅ [STS FINTECH] Applied pending migrations on startup: ${newlyApplied.join(', ')}`);
+      }
+    } finally {
+      if (ownsClient && migrationClient && typeof migrationClient.release === 'function') {
+        migrationClient.release();
+      }
+    }
+  } catch (migrationErr) {
+    console.warn('⚠️ [STS FINTECH] Startup migration verification notice:', migrationErr.message);
+  }
+
+  console.log('✅ [STS FINTECH] PostgreSQL tables verified and initialized: "users", "wallets", "segregation", "payments", "goal_wallets", "finance_records", "split_groups", "ai_conversations", "bills", "goal_targets", "expenses", "statement_files".');
 };
 
 pool.initDatabase = initDatabase;

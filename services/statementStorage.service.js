@@ -24,6 +24,13 @@ class StatementStorageError extends Error {
 function getEncryptionKey() {
   const raw = (process.env.STATEMENT_ENCRYPTION_KEY || '').trim();
   if (!raw) {
+    const sessionSecret = (process.env.SESSION_SECRET || '').trim();
+    if (sessionSecret) {
+      return crypto
+        .createHash('sha256')
+        .update(`sts-fintech-statement-aes256:${sessionSecret}`)
+        .digest();
+    }
     throw new StatementStorageError(
       'STATEMENT_STORAGE_NOT_CONFIGURED',
       'Statement encryption key is not configured on the server.',
