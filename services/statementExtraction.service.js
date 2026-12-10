@@ -1,4 +1,8 @@
 const crypto = require('crypto');
+const zlib = require('zlib');
+const OpenAI = require('openai');
+const { PDFParse, PasswordException } = require('pdf-parse');
+const { parse: parseCsvSync } = require('csv-parse/sync');
 const pool = require('../db');
 const {
   StatementStorageError,
@@ -8,9 +12,12 @@ const {
 const {
   AiMicroserviceError,
   extractStatementViaService,
+  isMicroserviceUnreachableError,
 } = require('./aiMicroserviceClient.service');
+const { assertGroqUrl, getGroqConfig } = require('./groqProvider.service');
 const {
   evaluateStatementAccuracy,
+  isValidIsoDate,
   parseDecimalToPaise,
   paiseToDecimalString,
 } = require('./statementAccuracyGate.service');
@@ -576,12 +583,45 @@ async function extractStatementForUser(userId, statementId, { password = null } 
     throw err;
   }
 
-  // Delegate parsing strictly to local Python extraction microservice over loopback HMAC
-  const pyResp = await extractStatementViaService({
-    fileBuffer,
-    fileFormat: stmt.file_format,
-    password: effectivePassword,
-  });
+  // Delegate parsing to local Python extraction microservice over loopback HMAC first;
+  // automatically fall back to built-in Node.js PDF/CSV/Excel + Groq extraction when unreachable.
+  let pyResp = null;
+  try {
+    pyResp = await extractStatementViaService({
+      fileBuffer,
+      fileFormat: stmt.file_format,
+      password: effectivePassword,
+    });
+    if (!pyResp || !pyResp.success || !pyResp.data) {
+      if (isMicroserviceUnreachableError(pyResp)) {
+        throw new AiMicroserviceError(
+          pyResp?.message || 'Local statement extraction service is unavailable or timed out.',
+          {
+            code: pyResp?.error || 'CONNECTION_FAILED',
+            statusCode: pyResp?.statusCode || 503,
+            endpoint: pyResp?.endpoint || '/internal/v1/statements/extract',
+            details: pyResp?.details || null,
+          }
+        );
+      }
+    }
+  } catch (microErr) {
+    if (isMicroserviceUnreachableError(microErr)) {
+      const reason = microErr.code || microErr.message || 'MICROSERVICE_UNAVAILABLE';
+      console.warn(
+        `⚠️ [STS FINTECH STATEMENTS] AI microservice unreachable (${reason}); falling back to Node.js + Groq statement extraction.`
+      );
+      pyResp = await extractStatementViaNodeFallback({
+        fileBuffer,
+        fileFormat: stmt.file_format,
+        password: effectivePassword,
+        bankName: stmt.bank_name || null,
+        accountLast4: stmt.account_last4 || null,
+      });
+    } else {
+      throw microErr;
+    }
+  }
 
   if (!pyResp || !pyResp.success || !pyResp.data) {
     const errCode = String(pyResp?.error || 'EXTRACTION_FAILED').slice(0, 64);
@@ -1028,9 +1068,1141 @@ async function getStatementPreviewForUser(userId, statementId) {
   };
 }
 
+// ===========================================================================
+// Built-In Node.js + Groq Fallback Extraction (PDF, CSV, XLS, XLSX)
+// Triggered ONLY when STS_AI_MICROSERVICE_URL is unreachable / timed out.
+// ===========================================================================
+
+const MONTH_MAP = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
+
+function buildIsoDateIfValid(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function normalizeFallbackIsoDate(raw) {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+
+  // YYYY-MM-DD or YYYY/MM/DD
+  let m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/.exec(s);
+  if (m) {
+    return buildIsoDateIfValid(Number(m[1]), Number(m[2]), Number(m[3]));
+  }
+
+  // DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY
+  m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})(?:\s.*)?$/.exec(s);
+  if (m) {
+    return buildIsoDateIfValid(Number(m[3]), Number(m[2]), Number(m[1]));
+  }
+
+  // DD/MM/YY, DD-MM-YY, DD.MM.YY
+  m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2})(?:\s.*)?$/.exec(s);
+  if (m) {
+    const yy = Number(m[3]);
+    const fullYear = yy >= 70 ? 1900 + yy : 2000 + yy;
+    return buildIsoDateIfValid(fullYear, Number(m[2]), Number(m[1]));
+  }
+
+  // DD MMM YYYY or DD-MMM-YYYY or DD-MMM-YY
+  m = /^(\d{1,2})[\s-]+([A-Za-z]{3,9})[\s,-]+(\d{2,4})$/.exec(s);
+  if (m) {
+    const mo = MONTH_MAP[m[2].toLowerCase()];
+    let yr = Number(m[3]);
+    if (yr < 100) yr = yr >= 70 ? 1900 + yr : 2000 + yr;
+    if (mo) return buildIsoDateIfValid(yr, mo, Number(m[1]));
+  }
+
+  // MMM DD, YYYY
+  m = /^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})$/.exec(s);
+  if (m) {
+    const mo = MONTH_MAP[m[1].toLowerCase()];
+    if (mo) return buildIsoDateIfValid(Number(m[3]), mo, Number(m[2]));
+  }
+
+  return null;
+}
+
+function normalizeFallbackDirection(rawDir, rawAmountText = null) {
+  if (rawDir !== null && rawDir !== undefined) {
+    const d = String(rawDir).trim().toLowerCase();
+    if (
+      d === 'credit' ||
+      d === 'cr' ||
+      d === 'income' ||
+      d === 'deposit' ||
+      d === 'inflow' ||
+      d === '+' ||
+      d === 'c' ||
+      d === 'fixed_income' ||
+      d === 'additional_income'
+    ) {
+      return 'credit';
+    }
+    if (
+      d === 'debit' ||
+      d === 'dr' ||
+      d === 'expense' ||
+      d === 'withdrawal' ||
+      d === 'outflow' ||
+      d === '-' ||
+      d === 'd' ||
+      d === 'fixed_expense' ||
+      d === 'additional_expense' ||
+      d === 'bill'
+    ) {
+      return 'debit';
+    }
+  }
+  if (rawAmountText !== null && rawAmountText !== undefined) {
+    const amt = String(rawAmountText).trim();
+    if (/\bcr\.?$/i.test(amt) || /^\+/.test(amt)) return 'credit';
+    if (/\bdr\.?$/i.test(amt) || /^-/.test(amt) || /^\(.*\)$/.test(amt)) return 'debit';
+  }
+  return null;
+}
+
+function normalizeFallbackDecimalString(rawVal, { allowNegative = false } = {}) {
+  if (rawVal === null || rawVal === undefined) return null;
+  let s = String(rawVal).trim();
+  if (!s) return null;
+
+  let isNegative = false;
+  if (/^\((.+)\)$/.test(s)) {
+    isNegative = true;
+    s = s.slice(1, -1).trim();
+  }
+
+  s = s
+    .replace(/(?:₹|\$|€|£)/g, '')
+    .replace(/\b(?:INR|RS\.?|CR\.?|DR\.?)\b/gi, '')
+    .replace(/,/g, '')
+    .replace(/\s+/g, '')
+    .trim();
+
+  if (s.startsWith('+')) {
+    s = s.slice(1);
+  } else if (s.startsWith('-')) {
+    isNegative = true;
+    s = s.slice(1);
+  }
+
+  if (!/^\d+(?:\.\d+)?$/.test(s)) {
+    return null;
+  }
+
+  // Strip leading zeros on integer part while preserving exact fractional digits
+  const [intPartRaw, fracPart] = s.split('.');
+  const intPart = intPartRaw.replace(/^0+(?=\d)/, '') || '0';
+  const canonical = fracPart !== undefined ? `${intPart}.${fracPart}` : intPart;
+
+  if (isNegative && allowNegative) {
+    return canonical === '0' || /^0\.0+$/.test(canonical) ? canonical : `-${canonical}`;
+  }
+  return canonical;
+}
+
+function decodeHtmlEntities(str) {
+  return String(str || '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+}
+
+function extractXlsxZipEntries(buffer) {
+  // Locate End of Central Directory (0x06054b50)
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, buffer.length - 65557);
+  for (let i = buffer.length - 22; i >= minOffset; i--) {
+    if (
+      buffer[i] === 0x50 &&
+      buffer[i + 1] === 0x4b &&
+      buffer[i + 2] === 0x05 &&
+      buffer[i + 3] === 0x06
+    ) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new StatementExtractionServiceError('CORRUPT_EXCEL', 'Invalid XLSX archive.', 422);
+  }
+
+  const totalEntries = buffer.readUInt16LE(eocdOffset + 10);
+  const cdOffset = buffer.readUInt32LE(eocdOffset + 16);
+  const entries = new Map();
+  let cursor = cdOffset;
+  const MAX_ENTRY_BYTES = 25 * 1024 * 1024;
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (
+      cursor + 46 > buffer.length ||
+      buffer[cursor] !== 0x50 ||
+      buffer[cursor + 1] !== 0x4b ||
+      buffer[cursor + 2] !== 0x01 ||
+      buffer[cursor + 3] !== 0x02
+    ) {
+      break;
+    }
+    const compressionMethod = buffer.readUInt16LE(cursor + 10);
+    const compressedSize = buffer.readUInt32LE(cursor + 20);
+    const uncompressedSize = buffer.readUInt32LE(cursor + 24);
+    const nameLen = buffer.readUInt16LE(cursor + 28);
+    const extraLen = buffer.readUInt16LE(cursor + 30);
+    const commentLen = buffer.readUInt16LE(cursor + 32);
+    const localHeaderOffset = buffer.readUInt32LE(cursor + 42);
+    const name = buffer.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
+    cursor += 46 + nameLen + extraLen + commentLen;
+
+    if (
+      uncompressedSize <= MAX_ENTRY_BYTES &&
+      (name === 'xl/sharedStrings.xml' || /^xl\/worksheets\/sheet\d+\.xml$/i.test(name))
+    ) {
+      const lhNameLen = buffer.readUInt16LE(localHeaderOffset + 26);
+      const lhExtraLen = buffer.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+      const slice = buffer.subarray(dataStart, dataStart + compressedSize);
+      const xmlBuf =
+        compressionMethod === 0
+          ? slice
+          : zlib.inflateRawSync(slice, { maxOutputLength: MAX_ENTRY_BYTES });
+      entries.set(name, xmlBuf.toString('utf8'));
+    }
+  }
+  return entries;
+}
+
+function colRefToIndex(ref) {
+  const letters = String(ref || '').replace(/[^A-Z]/gi, '').toUpperCase();
+  let idx = 0;
+  for (let i = 0; i < letters.length; i++) {
+    idx = idx * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return idx > 0 ? idx - 1 : -1;
+}
+
+function parseXlsxRecords(buffer) {
+  const entries = extractXlsxZipEntries(buffer);
+  const sharedStrings = [];
+  const ssXml = entries.get('xl/sharedStrings.xml');
+  if (ssXml) {
+    const siMatches = ssXml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/gi);
+    for (const si of siMatches) {
+      const tMatches = si[1].matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/gi);
+      let combined = '';
+      for (const t of tMatches) combined += decodeHtmlEntities(t[1]);
+      sharedStrings.push(combined.trim());
+    }
+  }
+
+  const sheetNames = Array.from(entries.keys())
+    .filter((n) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(n))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+  const records = [];
+  for (const sheetName of sheetNames) {
+    const sheetXml = entries.get(sheetName) || '';
+    const rowMatches = sheetXml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/gi);
+    for (const rowMatch of rowMatches) {
+      const rowCells = [];
+      const cellMatches = rowMatch[1].matchAll(/<c\b([^>]*)>([\s\S]*?)<\/c>/gi);
+      for (const cellMatch of cellMatches) {
+        const attrs = cellMatch[1] || '';
+        const body = cellMatch[2] || '';
+        const refMatch = /\br=["']([A-Z]+\d+)["']/i.exec(attrs);
+        const typeMatch = /\bt=["']([^"']+)["']/i.exec(attrs);
+        const colIdx = refMatch ? colRefToIndex(refMatch[1]) : rowCells.length;
+        const cellType = typeMatch ? typeMatch[1] : '';
+
+        let val = '';
+        if (cellType === 'inlineStr') {
+          const tMatches = body.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/gi);
+          for (const t of tMatches) val += decodeHtmlEntities(t[1]);
+        } else {
+          const vMatch = /<v[^>]*>([\s\S]*?)<\/v>/i.exec(body);
+          if (vMatch) {
+            const rawV = decodeHtmlEntities(vMatch[1]).trim();
+            if (cellType === 's') {
+              val = sharedStrings[Number(rawV)] ?? '';
+            } else {
+              val = rawV;
+            }
+          }
+        }
+        if (colIdx >= 0) {
+          while (rowCells.length <= colIdx) rowCells.push('');
+          rowCells[colIdx] = String(val || '').trim();
+        }
+      }
+      if (rowCells.some((c) => c !== '')) {
+        records.push(rowCells);
+      }
+    }
+  }
+  return records;
+}
+
+async function extractRawContentFromBuffer(fileBuffer, fileFormat, password = null) {
+  const fmt = String(fileFormat || '').trim().toLowerCase();
+
+  if (fmt === 'pdf') {
+    const parser = new PDFParse({
+      data: fileBuffer,
+      ...(typeof password === 'string' && password.length > 0 ? { password } : {}),
+    });
+    let textResult;
+    try {
+      textResult = await parser.getText();
+    } catch (err) {
+      const isPwdErr =
+        err instanceof PasswordException ||
+        err?.name === 'PasswordException' ||
+        /password|encrypted/i.test(String(err?.message || ''));
+      if (isPwdErr) {
+        return {
+          shortCircuit: {
+            success: true,
+            data: {
+              status: 'needs_password',
+              error_code: password ? 'INVALID_PDF_PASSWORD' : 'PASSWORD_REQUIRED',
+              message: password
+                ? 'Incorrect PDF password. Please re-enter the password.'
+                : 'PDF password is required for extraction.',
+            },
+          },
+        };
+      }
+      throw new StatementExtractionServiceError(
+        'PDF_PARSE_FAILED',
+        `Unable to read PDF contents: ${err?.message || 'Unknown PDF error'}`,
+        422
+      );
+    } finally {
+      await parser.destroy().catch(() => {});
+    }
+
+    const rawPages = Array.isArray(textResult?.pages) && textResult.pages.length > 0
+      ? textResult.pages.map((p, idx) => ({
+          pageNumber: Number(p.num || idx + 1),
+          text: String(p.text || '')
+            .replace(/--\s*\d+\s+of\s+\d+\s*--/g, '')
+            .trim(),
+        }))
+      : [
+          {
+            pageNumber: 1,
+            text: String(textResult?.text || '')
+              .replace(/--\s*\d+\s+of\s+\d+\s*--/g, '')
+              .trim(),
+          },
+        ];
+
+    const combinedAlphaNum = rawPages
+      .map((p) => p.text)
+      .join('\n')
+      .replace(/[^A-Za-z0-9]/g, '');
+
+    if (combinedAlphaNum.length < 15) {
+      return {
+        shortCircuit: {
+          success: true,
+          data: {
+            status: 'ai_extraction_not_available',
+            extraction_method: 'pdf_ocr',
+          },
+        },
+      };
+    }
+
+    return {
+      extractionMethod: 'pdf_text',
+      pages: rawPages.filter((p) => p.text.length > 0),
+      records: null,
+      rawText: rawPages.map((p) => `[Page ${p.pageNumber}]\n${p.text}`).join('\n\n'),
+    };
+  }
+
+  if (fmt === 'csv') {
+    let text = new TextDecoder('utf-8').decode(fileBuffer);
+    if (text.startsWith('\uFEFF')) text = text.slice(1);
+    const records = parseCsvSync(text, {
+      relax_column_count: true,
+      skip_empty_lines: true,
+      bom: true,
+      trim: true,
+    });
+    return {
+      extractionMethod: 'csv_parser',
+      pages: null,
+      records,
+      rawText: text,
+    };
+  }
+
+  if (fmt === 'xls') {
+    let text;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(fileBuffer);
+    } catch {
+      text = fileBuffer.toString('latin1');
+    }
+    if (text.startsWith('\uFEFF')) text = text.slice(1);
+    const trimmed = text.trim();
+
+    if (/<table\b/i.test(trimmed) && /<tr\b/i.test(trimmed)) {
+      const preambleText = decodeHtmlEntities(
+        trimmed
+          .replace(/<table[\s\S]*?<\/table>/gi, '\n')
+          .replace(/<(?:br|p|div|li|h[1-6])[^>]*>/gi, '\n')
+          .replace(/<[^>]+>/g, ' ')
+      )
+        .split('\n')
+        .map((l) => l.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+
+      const tableRows = [];
+      for (const tr of trimmed.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+        const cells = [];
+        for (const td of tr[1].matchAll(/<(?:td|th)\b[^>]*>([\s\S]*?)<\/(?:td|th)>/gi)) {
+          cells.push(decodeHtmlEntities(td[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim());
+        }
+        if (cells.some((c) => c !== '')) tableRows.push(cells);
+      }
+
+      const records = [
+        ...preambleText.map((line) => [line]),
+        ...tableRows,
+      ];
+      return {
+        extractionMethod: 'xls_html',
+        pages: null,
+        records,
+        rawText: records.map((r) => r.join(' | ')).join('\n'),
+      };
+    }
+
+    if (trimmed.includes('\t') && !trimmed.includes('\u0000')) {
+      const records = parseCsvSync(trimmed, {
+        delimiter: '\t',
+        relax_column_count: true,
+        skip_empty_lines: true,
+        trim: true,
+      });
+      return {
+        extractionMethod: 'xls_tsv',
+        pages: null,
+        records,
+        rawText: trimmed,
+      };
+    }
+
+    throw new StatementExtractionServiceError(
+      'UNSUPPORTED_XLS_BINARY_FALLBACK',
+      'Legacy binary .xls parsing requires the local Python microservice; please upload PDF, CSV, or XLSX.',
+      422
+    );
+  }
+
+  if (fmt === 'xlsx') {
+    const records = parseXlsxRecords(fileBuffer);
+    return {
+      extractionMethod: 'excel_parser',
+      pages: null,
+      records,
+      rawText: records.map((r) => r.join(' | ')).join('\n'),
+    };
+  }
+
+  throw new StatementExtractionServiceError(
+    'UNSUPPORTED_FILE_TYPE',
+    `Unsupported statement format "${fmt}" for extraction.`,
+    400
+  );
+}
+
+function buildChunksForGroq(rawContent) {
+  const MAX_CHUNK_CHARS = 9500;
+
+  if (Array.isArray(rawContent.pages) && rawContent.pages.length > 0) {
+    const headerContext = rawContent.pages[0].text
+      .split(/\r?\n/)
+      .slice(0, 20)
+      .join('\n');
+    const chunks = [];
+    let currentPages = [];
+    let currentLen = 0;
+
+    for (const page of rawContent.pages) {
+      const block = `[Page ${page.pageNumber}]\n${page.text}`;
+      if (currentPages.length > 0 && currentLen + block.length > MAX_CHUNK_CHARS) {
+        chunks.push({
+          text:
+            chunks.length > 0
+              ? `STATEMENT HEADER CONTEXT (DO NOT DUPLICATE TRANSACTIONS FROM HERE):\n${headerContext}\n\nTRANSACTIONS TO EXTRACT:\n${currentPages.join('\n\n')}`
+              : currentPages.join('\n\n'),
+        });
+        currentPages = [block];
+        currentLen = block.length;
+      } else {
+        currentPages.push(block);
+        currentLen += block.length;
+      }
+    }
+    if (currentPages.length > 0) {
+      chunks.push({
+        text:
+          chunks.length > 0
+            ? `STATEMENT HEADER CONTEXT (DO NOT DUPLICATE TRANSACTIONS FROM HERE):\n${headerContext}\n\nTRANSACTIONS TO EXTRACT:\n${currentPages.join('\n\n')}`
+            : currentPages.join('\n\n'),
+      });
+    }
+    return chunks;
+  }
+
+  const records = Array.isArray(rawContent.records) ? rawContent.records : [];
+  const lines = records.map((row) =>
+    row.map((cell) => String(cell ?? '').replace(/\s+/g, ' ').trim()).join(' | ')
+  );
+  if (lines.length === 0) {
+    return [{ text: String(rawContent.rawText || '').slice(0, MAX_CHUNK_CHARS) }];
+  }
+
+  const headerLines = lines.slice(0, Math.min(10, lines.length)).join('\n');
+  const chunks = [];
+  let batch = [];
+  let batchLen = 0;
+  const MAX_ROWS_PER_CHUNK = 55;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (
+      batch.length > 0 &&
+      (batch.length >= MAX_ROWS_PER_CHUNK || batchLen + line.length > MAX_CHUNK_CHARS)
+    ) {
+      chunks.push({
+        text:
+          chunks.length > 0
+            ? `STATEMENT HEADER CONTEXT (DO NOT DUPLICATE TRANSACTIONS FROM HERE):\n${headerLines}\n\nROWS TO EXTRACT:\n${batch.join('\n')}`
+            : batch.join('\n'),
+      });
+      batch = [line];
+      batchLen = line.length;
+    } else {
+      batch.push(line);
+      batchLen += line.length;
+    }
+  }
+  if (batch.length > 0) {
+    chunks.push({
+      text:
+        chunks.length > 0
+          ? `STATEMENT HEADER CONTEXT (DO NOT DUPLICATE TRANSACTIONS FROM HERE):\n${headerLines}\n\nROWS TO EXTRACT:\n${batch.join('\n')}`
+          : batch.join('\n'),
+    });
+  }
+  return chunks;
+}
+
+function extractJsonObjectFromText(rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return null;
+
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    const firstBrace = candidate.indexOf('{');
+    const lastBrace = candidate.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
+    }
+    throw new Error('Model response did not contain a valid JSON object.');
+  }
+}
+
+async function parseExtractedContentWithGroq(rawContent, { bankName = null, accountLast4 = null } = {}) {
+  const groqConfig = getGroqConfig();
+  if (!groqConfig.hasApiKey) {
+    throw new StatementExtractionServiceError(
+      'GROQ_API_KEY_MISSING',
+      'Local statement extraction microservice is unavailable and GROQ_API_KEY is not configured for fallback extraction.',
+      503
+    );
+  }
+
+  assertGroqUrl(groqConfig.baseUrl);
+  const groqClient = new OpenAI({
+    baseURL: groqConfig.baseUrl,
+    apiKey: groqConfig.apiKey,
+    timeout: 45000,
+    maxRetries: 0,
+  });
+
+  const chunks = buildChunksForGroq(rawContent);
+  const systemPrompt = [
+    'You are a high-precision financial bank statement parser for an Indian accounting system.',
+    'Extract statement metadata and every transaction row from the provided text into a single strict JSON object.',
+    'Return ONLY valid JSON with this exact structure:',
+    '{',
+    '  "bank_name": string | null,',
+    '  "account_last4": string | null,',
+    '  "detected_order": "oldest_first" | "newest_first" | "unknown",',
+    '  "metadata": {',
+    '    "period_start": "YYYY-MM-DD" | null,',
+    '    "period_end": "YYYY-MM-DD" | null,',
+    '    "opening_balance": "decimal string without commas or null",',
+    '    "closing_balance": "decimal string without commas or null",',
+    '    "clear_balance": "decimal string without commas or null",',
+    '    "opening_source": "printed" | "none",',
+    '    "closing_source": "printed" | "none"',
+    '  },',
+    '  "rows": [',
+    '    {',
+    '      "page_number": integer,',
+    '      "date": "YYYY-MM-DD",',
+    '      "raw_date_text": "exact date string from statement",',
+    '      "description": "full narration including continuation lines",',
+    '      "clean_merchant": "short merchant or counterparty name",',
+    '      "bank_reference": "UTR/Ref/Cheque number or null",',
+    '      "flow_type": "credit" | "debit",',
+    '      "amount": "exact positive decimal string without commas or currency symbol",',
+    '      "raw_amount_text": "exact amount string from statement",',
+    '      "balance": "exact running balance decimal string without commas or null",',
+    '      "raw_balance_text": "exact balance string from statement or null"',
+    '    }',
+    '  ]',
+    '}',
+    'CRITICAL RULES:',
+    '1. Do NOT round numbers. Preserve exact decimal digits (e.g. "100.125" must stay "100.125"). Remove commas and currency symbols from numeric strings.',
+    '2. Normalize dates to YYYY-MM-DD (Indian statements typically use DD/MM/YYYY or DD-MMM-YYYY).',
+    '3. flow_type must be "credit" (deposit/Cr/income) or "debit" (withdrawal/Dr/expense).',
+    '4. Only populate opening_balance, closing_balance, or clear_balance when explicitly printed in the statement; otherwise set them to null and source to "none".',
+    '5. Merge multi-line continuation descriptions (lines without a date or amount) into the preceding transaction description.',
+    '6. Skip repeated table headers across pages and never invent or omit transactions.',
+  ].join('\n');
+
+  const mergedRows = [];
+  const mergedMeta = {
+    period_start: null,
+    period_end: null,
+    opening_balance: null,
+    closing_balance: null,
+    clear_balance: null,
+    opening_source: 'none',
+    closing_source: 'none',
+  };
+  let detectedOrder = 'unknown';
+
+  for (let i = 0; i < chunks.length; i++) {
+    const userPrompt = [
+      `File format: ${rawContent.extractionMethod}`,
+      bankName ? `Account bank hint: ${bankName}` : '',
+      accountLast4 ? `Account last4 hint: ${accountLast4}` : '',
+      `Chunk ${i + 1} of ${chunks.length}:`,
+      chunks[i].text,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    let completion;
+    try {
+      try {
+        completion = await groqClient.chat.completions.create({
+          model: groqConfig.model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0,
+          response_format: { type: 'json_object' },
+        });
+      } catch (rfErr) {
+        const msg = String(rfErr?.message || '');
+        if ((rfErr?.status === 400 || rfErr?.statusCode === 400) && /response_format|json_object/i.test(msg)) {
+          completion = await groqClient.chat.completions.create({
+            model: groqConfig.model,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userPrompt },
+            ],
+            temperature: 0,
+          });
+        } else {
+          throw rfErr;
+        }
+      }
+    } catch (err) {
+      const status = err?.status || err?.statusCode;
+      if (status === 401) {
+        throw new StatementExtractionServiceError(
+          'INVALID_GROQ_API_KEY',
+          'Groq API authentication failed during fallback statement extraction.',
+          502
+        );
+      }
+      if (status === 429) {
+        throw new StatementExtractionServiceError(
+          'AI_RATE_LIMIT_REACHED',
+          'Groq AI rate limit reached during statement extraction. Please retry shortly.',
+          429
+        );
+      }
+      if (err?.name === 'AbortError' || err?.code === 'ETIMEDOUT' || /timeout/i.test(String(err?.message || ''))) {
+        throw new StatementExtractionServiceError(
+          'GROQ_TIMEOUT',
+          'Groq AI statement extraction timed out. Please retry.',
+          504
+        );
+      }
+      throw new StatementExtractionServiceError(
+        'GROQ_EXTRACTION_FAILED',
+        `Groq AI fallback statement extraction failed: ${err?.message || 'Unknown error'}`,
+        502
+      );
+    }
+
+    const contentStr = completion?.choices?.[0]?.message?.content || '';
+    let parsedJson;
+    try {
+      parsedJson = extractJsonObjectFromText(contentStr);
+    } catch (jsonErr) {
+      throw new StatementExtractionServiceError(
+        'GROQ_INVALID_JSON',
+        `Groq AI returned unparseable statement JSON: ${jsonErr.message}`,
+        502
+      );
+    }
+
+    const meta = parsedJson?.metadata && typeof parsedJson.metadata === 'object' ? parsedJson.metadata : {};
+    const ps = normalizeFallbackIsoDate(meta.period_start);
+    const pe = normalizeFallbackIsoDate(meta.period_end);
+    if (ps && (!mergedMeta.period_start || ps < mergedMeta.period_start)) mergedMeta.period_start = ps;
+    if (pe && (!mergedMeta.period_end || pe > mergedMeta.period_end)) mergedMeta.period_end = pe;
+
+    const ob = normalizeFallbackDecimalString(meta.opening_balance, { allowNegative: true });
+    if (ob !== null && mergedMeta.opening_balance === null && meta.opening_source !== 'derived') {
+      mergedMeta.opening_balance = ob;
+      mergedMeta.opening_source = 'printed';
+    }
+
+    const cb = normalizeFallbackDecimalString(meta.closing_balance, { allowNegative: true });
+    if (cb !== null && meta.closing_source !== 'derived') {
+      mergedMeta.closing_balance = cb;
+      mergedMeta.closing_source = 'printed';
+    }
+
+    const clr = normalizeFallbackDecimalString(meta.clear_balance, { allowNegative: true });
+    if (clr !== null) {
+      mergedMeta.clear_balance = clr;
+      if (mergedMeta.closing_source !== 'printed') {
+        mergedMeta.closing_source = 'printed';
+      }
+    }
+
+    if (
+      detectedOrder === 'unknown' &&
+      ['oldest_first', 'newest_first'].includes(parsedJson?.detected_order)
+    ) {
+      detectedOrder = parsedJson.detected_order;
+    }
+
+    if (Array.isArray(parsedJson?.rows)) {
+      for (const rawRow of parsedJson.rows) {
+        mergedRows.push(rawRow);
+      }
+    }
+  }
+
+  return finalizeFallbackExtractionPayload({
+    extractionMethod: rawContent.extractionMethod,
+    detectedOrder,
+    metadata: mergedMeta,
+    rawRows: mergedRows,
+  });
+}
+
+function parseTabularRecordsDeterministically(rawContent) {
+  const records = Array.isArray(rawContent.records) ? rawContent.records : [];
+  if (records.length === 0) {
+    throw new StatementExtractionServiceError(
+      'GROQ_API_KEY_MISSING',
+      'Local statement extraction microservice is unavailable and no tabular rows were found.',
+      503
+    );
+  }
+
+  let headerIdx = -1;
+  let colMap = {};
+  const meta = {
+    period_start: null,
+    period_end: null,
+    opening_balance: null,
+    closing_balance: null,
+    clear_balance: null,
+    opening_source: 'none',
+    closing_source: 'none',
+  };
+
+  const scanMetaLine = (rowCells) => {
+    const spaceLine = Array.isArray(rowCells)
+      ? rowCells.filter(Boolean).join(' ')
+      : String(rowCells || '');
+    const commaLine = Array.isArray(rowCells)
+      ? rowCells.filter(Boolean).join(',')
+      : String(rowCells || '');
+
+    const periodM = /period\s*:?\s*([0-9A-Za-z/-]+)\s+(?:to|-)\s+([0-9A-Za-z/-]+)/i.exec(spaceLine);
+    if (periodM) {
+      const ps = normalizeFallbackIsoDate(periodM[1]);
+      const pe = normalizeFallbackIsoDate(periodM[2]);
+      if (ps) meta.period_start = ps;
+      if (pe) meta.period_end = pe;
+    }
+    const openM = /opening\s*balance\s*:?\s*,?\s*([₹$,.\d-]+)/i.exec(commaLine);
+    if (openM) {
+      const val = normalizeFallbackDecimalString(openM[1], { allowNegative: true });
+      if (val !== null) {
+        meta.opening_balance = val;
+        meta.opening_source = 'printed';
+      }
+    }
+    const closeM = /closing\s*balance\s*:?\s*,?\s*([₹$,.\d-]+)/i.exec(commaLine);
+    if (closeM) {
+      const val = normalizeFallbackDecimalString(closeM[1], { allowNegative: true });
+      if (val !== null) {
+        meta.closing_balance = val;
+        meta.closing_source = 'printed';
+      }
+    }
+    const clearM = /clear\s*balance\s*:?\s*,?\s*([₹$,.\d-]+)/i.exec(commaLine);
+    if (clearM) {
+      const val = normalizeFallbackDecimalString(clearM[1], { allowNegative: true });
+      if (val !== null) {
+        meta.clear_balance = val;
+        meta.closing_source = 'printed';
+      }
+    }
+  };
+
+  const detectHeaderMap = (cells) => {
+    const map = {};
+    cells.forEach((c, idx) => {
+      const h = String(c || '').trim().toLowerCase();
+      if (!h) return;
+      if (map.date === undefined && /\b(txn\s*date|transaction\s*date|value\s*date|date)\b/.test(h)) map.date = idx;
+      else if (map.desc === undefined && /\b(particulars|narration|description|details|remarks)\b/.test(h)) map.desc = idx;
+      else if (map.ref === undefined && /\b(ref|utr|cheque|chq|reference)\b/.test(h)) map.ref = idx;
+      else if (map.debit === undefined && /\b(debit|withdrawal|dr\s*amt|paid\s*out)\b/.test(h)) map.debit = idx;
+      else if (map.credit === undefined && /\b(credit|deposit|cr\s*amt|paid\s*in)\b/.test(h)) map.credit = idx;
+      else if (map.drcr === undefined && /\b(dr\/cr|cr\/dr|type|flow)\b/.test(h)) map.drcr = idx;
+      else if (map.amount === undefined && /\b(amount|txn\s*amount)\b/.test(h)) map.amount = idx;
+      else if (map.balance === undefined && /\b(closing\s*bal|closing\s*balance|balance|running\s*bal)\b/.test(h)) map.balance = idx;
+    });
+    if (map.date !== undefined && (map.debit !== undefined || map.credit !== undefined || map.amount !== undefined)) {
+      return map;
+    }
+    return null;
+  };
+
+  for (let i = 0; i < records.length; i++) {
+    const row = records[i];
+    scanMetaLine(row);
+    if (headerIdx === -1) {
+      const detected = detectHeaderMap(row);
+      if (detected) {
+        headerIdx = i;
+        colMap = detected;
+      }
+    }
+  }
+
+  if (headerIdx === -1) {
+    throw new StatementExtractionServiceError(
+      'GROQ_API_KEY_MISSING',
+      'Local statement extraction microservice is unavailable and GROQ_API_KEY is not configured to parse this layout.',
+      503
+    );
+  }
+
+  const rawRows = [];
+  for (let i = headerIdx + 1; i < records.length; i++) {
+    const row = records[i];
+    const joined = row.filter(Boolean).join(' ').trim();
+    if (!joined) continue;
+
+    // Skip repeated header lines
+    if (detectHeaderMap(row)) continue;
+
+    // Footer metadata lines
+    if (/^(opening|closing|clear)\s*balance\b/i.test(joined) || /^period\s*:/i.test(joined)) {
+      scanMetaLine(row);
+      continue;
+    }
+
+    const rawDate = colMap.date !== undefined ? String(row[colMap.date] || '').trim() : '';
+    const descCell = colMap.desc !== undefined ? String(row[colMap.desc] || '').trim() : '';
+    const refCell = colMap.ref !== undefined ? String(row[colMap.ref] || '').trim() : '';
+    const debitRaw = colMap.debit !== undefined ? String(row[colMap.debit] || '').trim() : '';
+    const creditRaw = colMap.credit !== undefined ? String(row[colMap.credit] || '').trim() : '';
+    const amtRaw = colMap.amount !== undefined ? String(row[colMap.amount] || '').trim() : '';
+    const drcrRaw = colMap.drcr !== undefined ? String(row[colMap.drcr] || '').trim() : '';
+    const balRaw = colMap.balance !== undefined ? String(row[colMap.balance] || '').trim() : '';
+
+    // Continuation line without date or amounts
+    if (!rawDate && !debitRaw && !creditRaw && !amtRaw && descCell && rawRows.length > 0) {
+      rawRows[rawRows.length - 1].description = `${rawRows[rawRows.length - 1].description} ${descCell}`.trim();
+      continue;
+    }
+
+    let direction = null;
+    let rawAmountText = null;
+    const debNum = normalizeFallbackDecimalString(debitRaw);
+    const credNum = normalizeFallbackDecimalString(creditRaw);
+    const debNonZero = debNum !== null && !/^0+(?:\.0+)?$/.test(debNum);
+    const credNonZero = credNum !== null && !/^0+(?:\.0+)?$/.test(credNum);
+
+    if (debNonZero && !credNonZero) {
+      direction = 'debit';
+      rawAmountText = debitRaw;
+    } else if (credNonZero && !debNonZero) {
+      direction = 'credit';
+      rawAmountText = creditRaw;
+    } else if (amtRaw) {
+      rawAmountText = amtRaw;
+      direction = normalizeFallbackDirection(drcrRaw, amtRaw);
+    }
+
+    rawRows.push({
+      page_number: 1,
+      date: normalizeFallbackIsoDate(rawDate) || rawDate,
+      raw_date_text: rawDate || null,
+      description: descCell || 'Transaction',
+      clean_merchant: descCell || 'Transaction',
+      bank_reference: refCell || null,
+      flow_type: direction,
+      amount: normalizeFallbackDecimalString(rawAmountText),
+      raw_amount_text: rawAmountText || null,
+      balance: normalizeFallbackDecimalString(balRaw, { allowNegative: true }),
+      raw_balance_text: balRaw || null,
+    });
+  }
+
+  return finalizeFallbackExtractionPayload({
+    extractionMethod: rawContent.extractionMethod,
+    detectedOrder: 'unknown',
+    metadata: meta,
+    rawRows,
+  });
+}
+
+function finalizeFallbackExtractionPayload({
+  extractionMethod,
+  detectedOrder = 'unknown',
+  metadata = {},
+  rawRows = [],
+}) {
+  const normalizedRows = (Array.isArray(rawRows) ? rawRows : []).map((r, idx) => {
+    const rawDateText = r.raw_date_text || r.date || r.txn_date || null;
+    const txnDate =
+      normalizeFallbackIsoDate(r.txn_date) ||
+      normalizeFallbackIsoDate(r.date) ||
+      normalizeFallbackIsoDate(rawDateText);
+
+    const rawAmountText =
+      r.raw_amount_text !== undefined && r.raw_amount_text !== null
+        ? String(r.raw_amount_text).trim()
+        : r.amount_str !== undefined && r.amount_str !== null
+        ? String(r.amount_str).trim()
+        : r.amount !== undefined && r.amount !== null
+        ? String(r.amount).trim()
+        : null;
+
+    const direction = normalizeFallbackDirection(
+      r.direction ?? r.flow_type ?? r.type,
+      rawAmountText
+    );
+
+    const amountStr =
+      normalizeFallbackDecimalString(r.amount_str ?? r.amount ?? rawAmountText) || null;
+
+    const rawBalanceText =
+      r.raw_balance_text !== undefined && r.raw_balance_text !== null
+        ? String(r.raw_balance_text).trim()
+        : r.balance_after_str !== undefined && r.balance_after_str !== null
+        ? String(r.balance_after_str).trim()
+        : r.balance !== undefined && r.balance !== null
+        ? String(r.balance).trim()
+        : null;
+
+    const balanceAfterStr =
+      normalizeFallbackDecimalString(r.balance_after_str ?? r.balance ?? rawBalanceText, {
+        allowNegative: true,
+      }) || null;
+
+    const rawDescription = String(
+      r.raw_description || r.description || r.narration || r.particulars || 'Unknown Transaction'
+    ).trim();
+    const cleanMerchant = String(
+      r.clean_merchant || r.merchant || rawDescription
+    )
+      .trim()
+      .slice(0, 255);
+
+    return {
+      row_index: idx,
+      page_number: Number.isInteger(r.page_number) && r.page_number >= 1 ? r.page_number : 1,
+      txn_date: txnDate,
+      raw_date_text: rawDateText ? String(rawDateText).slice(0, 64) : null,
+      direction,
+      amount_str: amountStr,
+      raw_amount_text: rawAmountText ? String(rawAmountText).slice(0, 64) : null,
+      balance_after_str: balanceAfterStr,
+      raw_balance_text: rawBalanceText ? String(rawBalanceText).slice(0, 64) : null,
+      raw_description: rawDescription,
+      clean_merchant: cleanMerchant,
+      bank_reference: r.bank_reference ? String(r.bank_reference).trim().slice(0, 120) : null,
+      extraction_confidence: '0.900',
+      parse_errors: Array.isArray(r.parse_errors) ? [...r.parse_errors] : [],
+    };
+  });
+
+  // Determine chronological order and normalize to oldest_first for running-balance gate
+  let ascCount = 0;
+  let descCount = 0;
+  let prevDate = null;
+  for (const r of normalizedRows) {
+    if (!r.txn_date) continue;
+    if (prevDate) {
+      if (r.txn_date > prevDate) ascCount++;
+      else if (r.txn_date < prevDate) descCount++;
+    }
+    prevDate = r.txn_date;
+  }
+
+  let effectiveOrder = detectedOrder;
+  if (descCount > 0 && ascCount === 0) {
+    effectiveOrder = 'newest_first';
+  } else if (ascCount > 0 && descCount === 0) {
+    effectiveOrder = 'oldest_first';
+  }
+
+  const orderedRows =
+    effectiveOrder === 'newest_first' ? [...normalizedRows].reverse() : normalizedRows;
+  orderedRows.forEach((r, idx) => {
+    r.row_index = idx;
+  });
+
+  const finalMeta = { ...metadata };
+
+  // Derive opening_balance ONLY if not printed and row 0 has valid balance + amount + direction
+  if (
+    (finalMeta.opening_balance === null || finalMeta.opening_balance === undefined) &&
+    orderedRows.length > 0
+  ) {
+    const first = orderedRows[0];
+    const parsedBal = parseDecimalToPaise(first.balance_after_str);
+    const parsedAmt = parseDecimalToPaise(first.amount_str);
+    if (parsedBal.valid && parsedAmt.valid && parsedAmt.paise > 0n && first.direction) {
+      const derivedOpenPaise =
+        first.direction === 'credit'
+          ? parsedBal.paise - parsedAmt.paise
+          : parsedBal.paise + parsedAmt.paise;
+      finalMeta.opening_balance = paiseToDecimalString(derivedOpenPaise);
+      finalMeta.opening_source = 'derived';
+    }
+  }
+
+  // Derive closing_balance ONLY if neither closing_balance nor clear_balance was printed
+  if (
+    (finalMeta.closing_balance === null || finalMeta.closing_balance === undefined) &&
+    (finalMeta.clear_balance === null || finalMeta.clear_balance === undefined) &&
+    orderedRows.length > 0
+  ) {
+    const last = orderedRows[orderedRows.length - 1];
+    const parsedLastBal = parseDecimalToPaise(last.balance_after_str);
+    if (parsedLastBal.valid) {
+      finalMeta.closing_balance = paiseToDecimalString(parsedLastBal.paise);
+      finalMeta.closing_source = 'derived';
+    }
+  }
+
+  return {
+    success: true,
+    data: {
+      status: 'ok',
+      extraction_method: extractionMethod,
+      detected_order: effectiveOrder,
+      metadata: finalMeta,
+      rows: orderedRows,
+      header_signature_hash: null,
+      detected_column_mapping: null,
+    },
+  };
+}
+
+async function extractStatementViaNodeFallback({
+  fileBuffer,
+  fileFormat,
+  password = null,
+  bankName = null,
+  accountLast4 = null,
+}) {
+  const rawContent = await extractRawContentFromBuffer(fileBuffer, fileFormat, password);
+  if (rawContent.shortCircuit) {
+    return rawContent.shortCircuit;
+  }
+
+  const groqConfig = getGroqConfig();
+  if (groqConfig.hasApiKey) {
+    return parseExtractedContentWithGroq(rawContent, { bankName, accountLast4 });
+  }
+
+  // If GROQ_API_KEY is not configured, still allow deterministic tabular extraction
+  // for CSV / XLS / XLSX while requiring GROQ_API_KEY for unstructured PDFs.
+  if (Array.isArray(rawContent.records)) {
+    return parseTabularRecordsDeterministically(rawContent);
+  }
+
+  throw new StatementExtractionServiceError(
+    'GROQ_API_KEY_MISSING',
+    'Local statement extraction microservice is unavailable and GROQ_API_KEY is not configured for Node.js PDF extraction.',
+    503
+  );
+}
+
 module.exports = {
   StatementExtractionServiceError,
   extractStatementForUser,
   getStatementPreviewForUser,
   recalculateImportJobForExtraction,
+  extractStatementViaNodeFallback,
 };

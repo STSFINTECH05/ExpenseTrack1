@@ -413,15 +413,21 @@ async function sendAuthenticatedRequest(method, endpointPath, options = {}) {
     try {
       response = await fetch(fullUrl, fetchOptions);
     } catch (err) {
-      if (err.name === 'TimeoutError' || err.name === 'AbortError' || err.code === 'ETIMEDOUT') {
+      const causeCode = err?.cause?.code || err?.code || null;
+      if (
+        err.name === 'TimeoutError' ||
+        err.name === 'AbortError' ||
+        causeCode === 'ETIMEDOUT' ||
+        causeCode === 'UND_ERR_CONNECT_TIMEOUT'
+      ) {
         throw new AiMicroserviceError(
           `AI microservice request timed out after ${timeoutMs}ms [${validatedMethod} ${pathname}]`,
-          { code: 'REQUEST_TIMEOUT', statusCode: 504, endpoint: pathname }
+          { code: 'REQUEST_TIMEOUT', statusCode: 504, endpoint: pathname, details: causeCode }
         );
       }
       throw new AiMicroserviceError(
         `AI microservice connection failure: ${err.message} [${validatedMethod} ${pathname}]`,
-        { code: 'CONNECTION_FAILED', statusCode: 503, endpoint: pathname, details: err.code || null }
+        { code: 'CONNECTION_FAILED', statusCode: 503, endpoint: pathname, details: causeCode }
       );
     }
 
@@ -620,6 +626,53 @@ async function classifyPersonalTransaction(
   });
 }
 
+function isLoopbackBaseUrl(rawUrl) {
+  try {
+    const parsed = new URL((rawUrl || DEFAULT_MICROSERVICE_URL).trim());
+    const host = parsed.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+const UNREACHABLE_MICROSERVICE_CODES = new Set([
+  'CONNECTION_FAILED',
+  'REQUEST_TIMEOUT',
+  'MISSING_SECRET_KEY',
+  'WEAK_SECRET_KEY',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'ECONNRESET',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+function isMicroserviceUnreachableError(errOrResp) {
+  if (!errOrResp) return false;
+  const code = String(
+    errOrResp.code ||
+      errOrResp.error ||
+      errOrResp.cause?.code ||
+      errOrResp.details?.code ||
+      (typeof errOrResp.details === 'string' ? errOrResp.details : '') ||
+      ''
+  ).toUpperCase();
+  if (UNREACHABLE_MICROSERVICE_CODES.has(code)) {
+    return true;
+  }
+  const status = Number(errOrResp.statusCode || errOrResp.status || 0);
+  if (status === 404 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const msg = String(errOrResp.message || '');
+  if (/ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ECONNRESET|fetch failed/i.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Sends an encrypted/decrypted statement buffer (as base64 JSON) to the local Python
  * extraction route POST /internal/v1/statements/extract over loopback HMAC auth.
@@ -641,6 +694,25 @@ async function extractStatementViaService(
       statusCode: 400,
     });
   }
+
+  const config = getConfig();
+  const isProdRuntime =
+    process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER);
+  if (
+    isProdRuntime &&
+    isLoopbackBaseUrl(config.baseUrl) &&
+    process.env.STS_ALLOW_LOCALHOST_MICROSERVICE !== 'true'
+  ) {
+    return {
+      success: false,
+      error: 'CONNECTION_FAILED',
+      statusCode: 503,
+      endpoint: '/internal/v1/statements/extract',
+      message: 'Localhost AI microservice URL is unavailable in production.',
+      details: 'PRODUCTION_LOCALHOST_UNAVAILABLE',
+    };
+  }
+
   const payload = {
     file_format: String(fileFormat || '').trim().toLowerCase(),
     file_base64: fileBuffer.toString('base64'),
@@ -663,6 +735,8 @@ module.exports = {
 
   // Configuration
   getConfig,
+  isLoopbackBaseUrl,
+  isMicroserviceUnreachableError,
 
   // Cryptographic primitives
   buildCanonicalString,
