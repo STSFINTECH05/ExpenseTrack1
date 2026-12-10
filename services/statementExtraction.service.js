@@ -6,7 +6,7 @@ const { parse: parseCsvSync } = require('csv-parse/sync');
 const pool = require('../db');
 const {
   StatementStorageError,
-  readAndDecryptBuffer,
+  readAndDecryptBufferAsync,
   purgeExpiredStatementFiles,
 } = require('./statementStorage.service');
 const {
@@ -570,11 +570,12 @@ async function extractStatementForUser(userId, statementId, { password = null } 
 
   let fileBuffer;
   try {
-    fileBuffer = readAndDecryptBuffer({
+    fileBuffer = await readAndDecryptBufferAsync({
       userId,
       storageRelPath: stmt.storage_rel_path,
       encryptionIvHex: stmt.encryption_iv,
       encryptionTagHex: stmt.encryption_tag,
+      encryptedBlob: stmt.encrypted_blob || null,
     });
   } catch (err) {
     if (err instanceof StatementStorageError) {
@@ -1548,12 +1549,16 @@ async function extractRawContentFromBuffer(fileBuffer, fileFormat, password = nu
   );
 }
 
-const GROQ_JSON_FALLBACK_MODEL = 'llama-3.3-70b-versatile';
+const GROQ_STATEMENT_PRIMARY_MODEL = 'llama-3.3-70b-versatile';
+const GROQ_STATEMENT_BACKUP_MODEL = 'llama-3.1-8b-instant';
 const GROQ_STATEMENT_MAX_TOKENS = 8192;
+const GROQ_STATEMENT_TEMPERATURE = 0.1;
 
 function splitLargeTextBlockByLines(blockText, maxChars) {
-  if (blockText.length <= maxChars) return [blockText];
-  const lines = blockText.split(/\r?\n/);
+  const trimmed = String(blockText || '').trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxChars) return [trimmed];
+  const lines = trimmed.split(/\r?\n/);
   const parts = [];
   let buf = [];
   let bufLen = 0;
@@ -1578,52 +1583,61 @@ function buildChunksForGroq(rawContent) {
   const MAX_CHUNK_CHARS = 6000;
 
   if (Array.isArray(rawContent.pages) && rawContent.pages.length > 0) {
-    const headerContext = rawContent.pages[0].text
-      .split(/\r?\n/)
-      .slice(0, 20)
-      .join('\n');
-    const chunks = [];
-    let currentBlocks = [];
-    let currentLen = 0;
+    const cleanPages = rawContent.pages
+      .map((p, idx) => ({
+        pageNumber: Number(p.pageNumber || idx + 1),
+        text: String(p.text || '').trim(),
+      }))
+      .filter((p) => p.text.length > 0);
 
-    const flushChunk = () => {
-      if (currentBlocks.length === 0) return;
-      const body = currentBlocks.join('\n\n');
-      chunks.push({
-        text:
-          chunks.length > 0
-            ? `STATEMENT HEADER CONTEXT (DO NOT DUPLICATE TRANSACTIONS FROM HERE):\n${headerContext}\n\nTRANSACTIONS TO EXTRACT:\n${body}`
-            : body,
-      });
-      currentBlocks = [];
-      currentLen = 0;
-    };
+    if (cleanPages.length > 0) {
+      const headerContext = cleanPages[0].text
+        .split(/\r?\n/)
+        .slice(0, 20)
+        .join('\n');
+      const chunks = [];
+      let currentBlocks = [];
+      let currentLen = 0;
 
-    for (const page of rawContent.pages) {
-      const pageHeader = `[Page ${page.pageNumber}]`;
-      const pageSegments = splitLargeTextBlockByLines(
-        `${pageHeader}\n${page.text}`,
-        MAX_CHUNK_CHARS
-      );
-      for (const seg of pageSegments) {
-        const block = seg.startsWith('[Page ') ? seg : `${pageHeader}\n${seg}`;
-        if (currentBlocks.length > 0 && currentLen + block.length > MAX_CHUNK_CHARS) {
-          flushChunk();
+      const flushChunk = () => {
+        if (currentBlocks.length === 0) return;
+        const body = currentBlocks.join('\n\n');
+        chunks.push({
+          text:
+            chunks.length > 0
+              ? `STATEMENT HEADER CONTEXT (DO NOT DUPLICATE TRANSACTIONS FROM HERE):\n${headerContext}\n\nTRANSACTIONS TO EXTRACT:\n${body}`
+              : body,
+        });
+        currentBlocks = [];
+        currentLen = 0;
+      };
+
+      for (const page of cleanPages) {
+        const pageHeader = `[Page ${page.pageNumber}]`;
+        const pageSegments = splitLargeTextBlockByLines(
+          `${pageHeader}\n${page.text}`,
+          MAX_CHUNK_CHARS
+        );
+        for (const seg of pageSegments) {
+          const block = seg.startsWith('[Page ') ? seg : `${pageHeader}\n${seg}`;
+          if (currentBlocks.length > 0 && currentLen + block.length > MAX_CHUNK_CHARS) {
+            flushChunk();
+          }
+          currentBlocks.push(block);
+          currentLen += block.length;
         }
-        currentBlocks.push(block);
-        currentLen += block.length;
       }
+      flushChunk();
+      return chunks;
     }
-    flushChunk();
-    return chunks;
   }
 
   const records = Array.isArray(rawContent.records) ? rawContent.records : [];
-  const lines = records.map((row) =>
-    row.map((cell) => String(cell ?? '').replace(/\s+/g, ' ').trim()).join(' | ')
-  );
+  const lines = records
+    .map((row) => row.map((cell) => String(cell ?? '').replace(/\s+/g, ' ').trim()).join(' | '))
+    .filter((line) => line.length > 0);
   if (lines.length === 0) {
-    return splitLargeTextBlockByLines(String(rawContent.rawText || ''), MAX_CHUNK_CHARS).map(
+    return splitLargeTextBlockByLines(String(rawContent.rawText || '').trim(), MAX_CHUNK_CHARS).map(
       (text) => ({ text })
     );
   }
@@ -1770,15 +1784,15 @@ function mapGroqFailureToServiceError(err) {
 }
 
 async function requestGroqStatementChunkJson({ groqClient, primaryModel, systemPrompt, userPrompt }) {
-  const attempts = [
-    { model: primaryModel, useJsonFormat: true },
-  ];
+  const attempts = [{ model: primaryModel, useJsonFormat: true }];
 
-  if (primaryModel !== GROQ_JSON_FALLBACK_MODEL) {
-    attempts.push({ model: GROQ_JSON_FALLBACK_MODEL, useJsonFormat: true });
-    attempts.push({ model: GROQ_JSON_FALLBACK_MODEL, useJsonFormat: false });
+  if (primaryModel !== GROQ_STATEMENT_BACKUP_MODEL) {
+    attempts.push({ model: GROQ_STATEMENT_BACKUP_MODEL, useJsonFormat: true });
   }
   attempts.push({ model: primaryModel, useJsonFormat: false });
+  if (primaryModel !== GROQ_STATEMENT_BACKUP_MODEL) {
+    attempts.push({ model: GROQ_STATEMENT_BACKUP_MODEL, useJsonFormat: false });
+  }
 
   let lastError = null;
   for (let idx = 0; idx < attempts.length; idx++) {
@@ -1789,14 +1803,17 @@ async function requestGroqStatementChunkJson({ groqClient, primaryModel, systemP
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ],
-      temperature: 0,
+      temperature: GROQ_STATEMENT_TEMPERATURE,
       max_tokens: GROQ_STATEMENT_MAX_TOKENS,
       ...(attempt.useJsonFormat ? { response_format: { type: 'json_object' } } : {}),
     };
 
     try {
       const completion = await groqClient.chat.completions.create(reqParams);
-      const contentStr = completion?.choices?.[0]?.message?.content || '';
+      const contentStr = completion?.choices?.[0]?.message?.content?.trim() || '';
+      if (!contentStr) {
+        throw new Error('Model response was empty.');
+      }
       const parsedJson = extractJsonObjectFromText(contentStr);
       if (parsedJson && typeof parsedJson === 'object') {
         return parsedJson;
@@ -1805,7 +1822,21 @@ async function requestGroqStatementChunkJson({ groqClient, primaryModel, systemP
     } catch (err) {
       lastError = err;
       const status = Number(err?.status || err?.statusCode || 0);
-      if (status === 401 || status === 429) {
+      if (status === 401) {
+        throw mapGroqFailureToServiceError(err);
+      }
+
+      const hasAnotherModelRemaining = attempts
+        .slice(idx + 1)
+        .some((nextAttempt) => nextAttempt.model !== attempt.model);
+
+      if (status === 429) {
+        if (hasAnotherModelRemaining) {
+          console.warn(
+            `⚠️ [STS FINTECH STATEMENTS] Groq model (${attempt.model}) hit rate limit (429); switching to backup model.`
+          );
+          continue;
+        }
         throw mapGroqFailureToServiceError(err);
       }
 
@@ -1853,7 +1884,14 @@ async function parseExtractedContentWithGroq(rawContent, { bankName = null, acco
     maxRetries: 0,
   });
 
-  const primaryModel = (process.env.GROQ_STATEMENT_MODEL || groqConfig.model || GROQ_JSON_FALLBACK_MODEL).trim();
+  // Never use reasoning models (e.g. openai/gpt-oss-20b) for statement JSON extraction,
+  // because they consume max_tokens in message.reasoning and return an empty message.content.
+  const envStatementModel = (process.env.GROQ_STATEMENT_MODEL || '').trim();
+  const isReasoningModel = /gpt-oss|deepseek-r1|qwq/i.test(envStatementModel);
+  const primaryModel =
+    envStatementModel && !isReasoningModel
+      ? envStatementModel
+      : GROQ_STATEMENT_PRIMARY_MODEL;
   const chunks = buildChunksForGroq(rawContent);
   const systemPrompt = [
     'You are a high-precision financial bank statement parser for an Indian accounting system.',
