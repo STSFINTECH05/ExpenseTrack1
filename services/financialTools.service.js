@@ -30,27 +30,24 @@ const {
   searchUserTransactions,
   validateCalendarDate,
 } = require('./transactionIntent.service');
+const {
+  getIstCalendarParts,
+  addCalendarDays,
+} = require('../utils/istDate');
 
-// Helper to calculate date boundaries
-function getDateBoundaries(period = '30d', customStart = null, customEnd = null) {
-  const now = new Date();
-  const todayStr = now.toISOString().split('T')[0];
-
-  const addDays = (dStr, days) => {
-    const d = new Date(dStr);
-    d.setDate(d.getDate() + days);
-    return d.toISOString().split('T')[0];
-  };
+// Helper to calculate calendar date boundaries in Asia/Kolkata
+function getDateBoundaries(period = '30d', customStart = null, customEnd = null, now = new Date()) {
+  const { year, month, dateStr: todayStr } = getIstCalendarParts(now);
 
   if (period === '10d') {
-    return { startDate: addDays(todayStr, -9), endDate: todayStr };
+    return { startDate: addCalendarDays(todayStr, -9), endDate: todayStr };
   } else if (period === '30d') {
-    return { startDate: addDays(todayStr, -29), endDate: todayStr };
+    return { startDate: addCalendarDays(todayStr, -29), endDate: todayStr };
   } else if (period === 'currentMonth') {
-    const start = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+    const start = `${year}-${String(month).padStart(2, '0')}-01`;
     return { startDate: start, endDate: todayStr };
   } else if (period === 'yearly') {
-    return { startDate: `${now.getFullYear()}-01-01`, endDate: `${now.getFullYear()}-12-31` };
+    return { startDate: `${year}-01-01`, endDate: `${year}-12-31` };
   } else if (period === 'custom') {
     if (!customStart || !customEnd) {
       throw new Error('startDate and endDate (YYYY-MM-DD) are required for custom period.');
@@ -62,7 +59,7 @@ function getDateBoundaries(period = '30d', customStart = null, customEnd = null)
   }
 
   // Fallback to 30d
-  return { startDate: addDays(todayStr, -29), endDate: todayStr };
+  return { startDate: addCalendarDays(todayStr, -29), endDate: todayStr };
 }
 
 /**

@@ -3,12 +3,12 @@
  * AI Transaction Assistant - Step 3: Secure Backend Action Execution Verification Suite
  *
  * Verifies all security invariants, execution mechanics, and lifecycles:
- * 1.  CREATE_EXPENSE: Valid proposal preparation and atomic confirmation (dual-write to segregation & finance_records)
- * 2.  CREATE_FIXED_EXPENSE: Fixed expense creation with default schedule and dual-write
- * 3.  CREATE_INCOME: Additional income creation with dual-write
- * 4.  CREATE_FIXED_INCOME: Fixed income creation with dual-write
- * 5.  UPDATE_TRANSACTION: Modifies attributes across both segregation and finance_records atomically
- * 6.  DELETE_TRANSACTION: Removes records from both segregation and finance_records atomically
+ * 1.  CREATE_EXPENSE: Valid proposal preparation and atomic confirmation (single-ledger write to segregation; finance_records untouched)
+ * 2.  CREATE_FIXED_EXPENSE: Fixed expense creation with default schedule
+ * 3.  CREATE_INCOME: Additional income creation
+ * 4.  CREATE_FIXED_INCOME: Fixed income creation
+ * 5.  UPDATE_TRANSACTION: Modifies attributes in segregation atomically without touching finance_records
+ * 6.  DELETE_TRANSACTION: Removes records from segregation atomically without touching finance_records
  * 7.  Validation guards: Rejects non-positive amount, empty name, invalid calendar date, invalid time, invalid record type
  * 8.  Replay protection: Rejects double confirmation / duplicate execution (HTTP 409 ALREADY_EXECUTED)
  * 9.  Cancellation lifecycle: Cancel transitions to 'cancelled', blocks confirmation, blocks cancelling executed action
@@ -26,6 +26,7 @@ const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 const pool = require('../db');
+const { assertTestDatabase, createRandomArgon2Hash } = require('./testDbGuard');
 const {
   preparePendingAction,
   confirmPendingAction,
@@ -51,6 +52,7 @@ async function runTestSuite() {
   let testUserBId = null;
 
   try {
+    await assertTestDatabase(pool);
     // -------------------------------------------------------------------------
     // Setup Test Users
     // -------------------------------------------------------------------------
@@ -60,10 +62,12 @@ async function runTestSuite() {
     if (userARes.rows.length > 0) {
       testUserAId = userARes.rows[0].id;
     } else {
+      const dummyHashA = await createRandomArgon2Hash();
       const newUser = await pool.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Step3 User A', 'Step3 User A', 'step3_user_a@stsfintech.com', 'dummy_hash')
-         RETURNING id;`
+         VALUES ('Step3 User A', 'Step3 User A', 'step3_user_a@stsfintech.com', $1)
+         RETURNING id;`,
+        [dummyHashA]
       );
       testUserAId = newUser.rows[0].id;
     }
@@ -74,10 +78,12 @@ async function runTestSuite() {
     if (userBRes.rows.length > 0) {
       testUserBId = userBRes.rows[0].id;
     } else {
+      const dummyHashB = await createRandomArgon2Hash();
       const newUserB = await pool.query(
         `INSERT INTO users (full_name, name, email, password_hash)
-         VALUES ('Step3 User B', 'Step3 User B', 'step3_user_b@stsfintech.com', 'dummy_hash')
-         RETURNING id;`
+         VALUES ('Step3 User B', 'Step3 User B', 'step3_user_b@stsfintech.com', $1)
+         RETURNING id;`,
+        [dummyHashB]
       );
       testUserBId = newUserB.rows[0].id;
     }
@@ -135,20 +141,19 @@ async function runTestSuite() {
     assert.strictEqual(segCheck1.rows[0].name, 'STEP3_TEST_LUNCH');
     assert.strictEqual(parseFloat(segCheck1.rows[0].amount), 750.50);
 
-    // Verify finance_records dual-write synchronization
+    // Verify finance_records stays untouched (single-ledger segregation write)
     const finCheck1 = await pool.query(
       `SELECT * FROM finance_records WHERE user_id = $1 AND name = 'STEP3_TEST_LUNCH';`,
       [testUserAId]
     );
-    assert.strictEqual(finCheck1.rows.length, 1);
-    assert.strictEqual(parseFloat(finCheck1.rows[0].amount), 750.50);
+    assert.strictEqual(finCheck1.rows.length, 0, 'finance_records must remain untouched on CREATE_EXPENSE');
 
     // Verify pending action status transitioned to executed
     const actionCheck1 = await getPendingAction(testUserAId, pending1.id);
     assert.strictEqual(actionCheck1.status, 'executed');
     assert.ok(actionCheck1.executed_at, 'executed_at timestamp must be set');
 
-    console.log('  ✔ CREATE_EXPENSE executed atomically with verified dual-write to segregation & finance_records.\n');
+    console.log('  ✔ CREATE_EXPENSE executed atomically in segregation while leaving finance_records untouched.\n');
     passedTests++;
 
     // -------------------------------------------------------------------------
@@ -307,12 +312,16 @@ async function runTestSuite() {
     assert.strictEqual(parseFloat(segUpdated.rows[0].amount), 320.00);
     assert.strictEqual(segUpdated.rows[0].name, 'STEP3_UPDATED_COFFEE_SNACKS');
 
-    // Verify finance_records updated
-    const finUpdated = await pool.query(`SELECT * FROM finance_records WHERE user_id = $1 AND name = 'STEP3_UPDATED_COFFEE_SNACKS';`, [testUserAId]);
-    assert.strictEqual(finUpdated.rows.length, 1);
-    assert.strictEqual(parseFloat(finUpdated.rows[0].amount), 320.00);
+    // Verify legacy finance_records baseline row remains completely untouched
+    const finUntouched = await pool.query(
+      `SELECT name, amount FROM finance_records WHERE user_id = $1 AND name IN ('STEP3_ORIGINAL_COFFEE', 'STEP3_UPDATED_COFFEE_SNACKS');`,
+      [testUserAId]
+    );
+    assert.strictEqual(finUntouched.rows.length, 1);
+    assert.strictEqual(finUntouched.rows[0].name, 'STEP3_ORIGINAL_COFFEE');
+    assert.strictEqual(parseFloat(finUntouched.rows[0].amount), 250.00);
 
-    console.log('  ✔ UPDATE_TRANSACTION updated segregation and finance_records atomically.\n');
+    console.log('  ✔ UPDATE_TRANSACTION updated segregation atomically while leaving finance_records untouched.\n');
     passedTests++;
 
     // -------------------------------------------------------------------------
@@ -354,11 +363,11 @@ async function runTestSuite() {
     const segDelCheck = await pool.query(`SELECT * FROM segregation WHERE id = $1;`, [deleteTargetId]);
     assert.strictEqual(segDelCheck.rows.length, 0);
 
-    // Verify deleted from finance_records
+    // Verify finance_records legacy row was NOT touched or deleted
     const finDelCheck = await pool.query(`SELECT * FROM finance_records WHERE user_id = $1 AND name = 'STEP3_TO_DELETE';`, [testUserAId]);
-    assert.strictEqual(finDelCheck.rows.length, 0);
+    assert.strictEqual(finDelCheck.rows.length, 1, 'finance_records legacy row must NOT be deleted');
 
-    console.log('  ✔ DELETE_TRANSACTION removed records from segregation and finance_records atomically.\n');
+    console.log('  ✔ DELETE_TRANSACTION removed record from segregation atomically while leaving finance_records untouched.\n');
     passedTests++;
 
     // -------------------------------------------------------------------------
@@ -1712,9 +1721,9 @@ async function runTestSuite() {
     const checkDeleted37 = await pool.query(`SELECT id FROM segregation WHERE id = $1;`, [delTarget37]);
     assert.strictEqual(checkDeleted37.rows.length, 0, 'Target record must be deleted in segregation');
 
-    // Verify deleted from finance_records
-    const checkFinDeleted37 = await pool.query(`SELECT id FROM finance_records WHERE id = $1;`, [delFinTarget37]);
-    assert.strictEqual(checkFinDeleted37.rows.length, 0, 'Mirrored record must be deleted in finance_records');
+    // Verify finance_records untouched (no dual-delete)
+    const checkFinUntouched37 = await pool.query(`SELECT id FROM finance_records WHERE id = $1;`, [delFinTarget37]);
+    assert.strictEqual(checkFinUntouched37.rows.length, 1, 'Legacy finance_records row must remain untouched');
 
     const checkPendingStatus37 = await getPendingAction(testUserAId, delProp37.id);
     assert.strictEqual(checkPendingStatus37.status, 'executed', 'Pending action must be marked executed');

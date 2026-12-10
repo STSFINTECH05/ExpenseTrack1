@@ -32,6 +32,9 @@ const {
   detectRecurringExpenses,
   normalizeTransactionName,
 } = require('./recurringExpense.service');
+const {
+  getIstTodayString,
+} = require('../utils/istDate');
 
 // =============================================================================
 // Configuration Constants
@@ -68,7 +71,7 @@ function parseUTCDate(dateInput) {
   if (!dateInput) return null;
   if (dateInput instanceof Date) {
     if (Number.isNaN(dateInput.getTime())) return null;
-    return new Date(Date.UTC(dateInput.getUTCFullYear(), dateInput.getUTCMonth(), dateInput.getUTCDate(), 12, 0, 0));
+    return new Date(Date.UTC(dateInput.getFullYear(), dateInput.getMonth(), dateInput.getDate(), 12, 0, 0));
   }
   if (typeof dateInput !== 'string') return null;
 
@@ -481,6 +484,8 @@ async function evaluateIncomeObservation(userId, targetAmount, targetDate) {
         SUM(amount)::numeric AS monthly_income
       FROM segregation
       WHERE user_id = $1
+        AND COALESCE(excluded_from_totals, FALSE) = FALSE
+        AND COALESCE(flow_type, 'income') = 'income'
         AND type IN ('additional_income', 'fixed_income')
         AND amount > 0
         AND date < $2
@@ -569,7 +574,7 @@ async function evaluateTransactionAgainstHistory(userId, transactionOrId) {
   if (typeof transactionOrId === 'number' || (typeof transactionOrId === 'string' && /^\d+$/.test(transactionOrId))) {
     const txId = parseInt(transactionOrId, 10);
     const txQuery = `
-      SELECT id, name, description, amount, category, date, time, type, associated_wallet, user_id, created_at
+      SELECT id, name, description, amount, category, date, time, type, flow_type, flow_nature, excluded_from_totals, associated_wallet, user_id, created_at
       FROM segregation
       WHERE id = $1 AND user_id = $2;
     `;
@@ -590,9 +595,15 @@ async function evaluateTransactionAgainstHistory(userId, transactionOrId) {
     throw new Error('Personal Anomaly Service: transactionOrId must be a numeric ID or transaction object.');
   }
 
-  // 2. Validate transaction eligibility
+  // 2. Validate transaction eligibility (neutral flows are never screened as expense anomalies)
   const targetType = (tx.type || '').trim();
-  if (!ELIGIBLE_EXPENSE_TYPES.includes(targetType)) {
+  const targetFlowType = (tx.flow_type || '').trim();
+  const isNeutralFlow =
+    Boolean(tx.excluded_from_totals) ||
+    ['self_transfer', 'refund', 'investment', 'cc_bill_payment'].includes(targetType) ||
+    (targetFlowType && !['expense', 'bill'].includes(targetFlowType));
+
+  if (isNeutralFlow || !ELIGIBLE_EXPENSE_TYPES.includes(targetType)) {
     return {
       success: false,
       screeningType: 'DETERMINISTIC_STATISTICAL_VARIANCE',
@@ -601,6 +612,7 @@ async function evaluateTransactionAgainstHistory(userId, transactionOrId) {
         id: tx.id || null,
         name: tx.name,
         type: targetType,
+        flowType: targetFlowType || null,
         amount: tx.amount,
       },
       explanation: `Transaction type '${targetType}' is not an expense. Only 'additional_expense', 'fixed_expense', and 'bill' are screened for spending variance.`,
@@ -652,6 +664,8 @@ async function evaluateTransactionAgainstHistory(userId, transactionOrId) {
     SELECT id, name, description, amount, category, date, time, type
     FROM segregation
     WHERE user_id = $1
+      AND COALESCE(excluded_from_totals, FALSE) = FALSE
+      AND COALESCE(flow_type, 'expense') IN ('expense', 'bill')
       AND type IN ('additional_expense', 'fixed_expense', 'bill')
       AND amount > 0
       AND date >= $2
@@ -916,14 +930,15 @@ async function getRecentSpendingVariance(userId, options = {}) {
   const limit = Math.min(Math.max(1, parseInt(options.limit, 10) || 10), 50);
   const lookbackDays = Math.min(Math.max(1, parseInt(options.lookbackDays, 10) || 30), 365);
 
-  const now = new Date();
-  const endDateStr = formatUTCDate(now);
+  const endDateStr = getIstTodayString(options.now);
   const startDateStr = addDays(endDateStr, -lookbackDays);
 
   const query = `
     SELECT id, name, description, amount, category, date, time, type, associated_wallet
     FROM segregation
     WHERE user_id = $1
+      AND COALESCE(excluded_from_totals, FALSE) = FALSE
+      AND COALESCE(flow_type, 'expense') IN ('expense', 'bill')
       AND type IN ('additional_expense', 'fixed_expense', 'bill')
       AND amount > 0
       AND date >= $2 AND date <= $3

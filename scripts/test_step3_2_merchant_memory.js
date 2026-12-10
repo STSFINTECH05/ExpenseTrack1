@@ -277,7 +277,7 @@ async function main() {
       assert.strictEqual(res.json.status, 'SUCCESS');
       assert.strictEqual(res.json.source, 'ml_microservice');
       assert.strictEqual(res.json.suggestion.source, 'ml_microservice');
-      assert.strictEqual(res.json.suggestion.category, 'General');
+      assert.strictEqual(res.json.suggestion.category, 'Shopping');
       assert.strictEqual(res.json.suggestion.rawCategory, 'Shopping');
       assert.strictEqual(res.json.suggestion.requiresManualConfirmation, true);
     });

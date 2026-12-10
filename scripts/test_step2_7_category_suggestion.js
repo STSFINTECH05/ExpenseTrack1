@@ -288,7 +288,7 @@ async function main() {
         ['Investment Returns', 'Investment & Yield'],
         ['Business Income', 'Retainer'],
         ['Rental Income', 'Retainer'],
-        ['Salary', 'General'],
+        ['Salary', 'Payroll & Salaries'],
         ['Other Income', 'General'],
       ];
       for (const [raw, expected] of v2IncomeCases) {
@@ -301,14 +301,14 @@ async function main() {
       // V2.2 canonical expense -> UI checks
       const v2ExpenseCases = [
         ['Subscriptions', 'Software Subscription'],
-        ['Housing', 'Office Rent'],
+        ['Housing', 'House Rent'],
         ['Utilities', 'Utilities & Bills'],
         ['Transportation', 'Operations & Travel'],
         ['Travel', 'Operations & Travel'],
         ['Financial Services', 'Legal & Compliance'],
-        ['Food & Dining', 'General'],
-        ['Groceries', 'General'],
-        ['Shopping', 'General'],
+        ['Food & Dining', 'Food & Dining'],
+        ['Groceries', 'Food & Dining'],
+        ['Shopping', 'Shopping'],
         ['Entertainment', 'General'],
         ['Healthcare', 'General'],
         ['Education', 'General'],

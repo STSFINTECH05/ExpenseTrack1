@@ -21,9 +21,11 @@
  */
 
 const http = require('http');
+const app = require('../server');
 const pool = require('../db');
+const { startIsolatedTestServer } = require('./testDbGuard');
 
-const BASE_URL = 'http://localhost:5000';
+let BASE_URL = null;
 
 function makeRequest({ method = 'GET', path, headers = {}, body = null, cookie = '' }) {
   return new Promise((resolve, reject) => {
@@ -63,18 +65,12 @@ async function runStep5Integration() {
   console.log('🚀 STS FINTECH - MILESTONE 2 STEP 5 FRONTEND INTEGRATION TEST SUITE');
   console.log('========================================================================\n');
 
-  let serverInstance = null;
+  let testServer = null;
   const testUserIds = [];
 
   try {
-    // 0. Ensure backend server is running
-    const ping = await makeRequest({ path: '/api/auth/csrf' }).catch(() => null);
-    if (!ping || ping.status !== 200) {
-      console.log('ℹ Starting backend server on port 5000...');
-      const app = require('../server');
-      serverInstance = await app.startServer();
-      await new Promise((r) => setTimeout(r, 1000));
-    }
+    testServer = await startIsolatedTestServer(app, pool);
+    BASE_URL = testServer.baseUrl;
 
     // 1. Register User A
     console.log('▶ [TEST 1] Registering User A and acquiring CSRF + session cookies...');
@@ -320,8 +316,8 @@ async function runStep5Integration() {
     if (err.stack) console.error(err.stack);
     process.exitCode = 1;
   } finally {
-    if (serverInstance && serverInstance.close) {
-      serverInstance.close();
+    if (testServer) {
+      await testServer.close();
     }
     await pool.end().catch(() => {});
   }

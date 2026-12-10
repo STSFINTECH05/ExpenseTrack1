@@ -86,7 +86,11 @@ function getConfig() {
     }
   }
 
-  const rawKey = (process.env.STS_AI_MICROSERVICE_KEY || '').trim();
+  const rawKey = (
+    process.env.STS_AI_MICROSERVICE_KEY ||
+    process.env.STS_INTERNAL_SERVICE_KEY ||
+    ''
+  ).trim();
   const hasKey = Boolean(rawKey && rawKey.length >= MIN_SECRET_KEY_LENGTH);
 
   return {
@@ -103,7 +107,11 @@ function getConfig() {
  * @returns {string}
  */
 function getSecretKey() {
-  const key = (process.env.STS_AI_MICROSERVICE_KEY || '').trim();
+  const key = (
+    process.env.STS_AI_MICROSERVICE_KEY ||
+    process.env.STS_INTERNAL_SERVICE_KEY ||
+    ''
+  ).trim();
   if (!key) {
     throw new AiMicroserviceError(
       'Security Violation: STS_AI_MICROSERVICE_KEY is not configured in environment.',
@@ -567,6 +575,7 @@ async function checkLiveness(options = {}) {
 }
 
 const PERSONAL_CLASSIFY_TIMEOUT_MS = 2500;
+const STATEMENT_EXTRACT_TIMEOUT_MS = 60000;
 
 /**
  * Retrieves the detailed model registry status (/internal/v2/models/status).
@@ -611,6 +620,43 @@ async function classifyPersonalTransaction(
   });
 }
 
+/**
+ * Sends an encrypted/decrypted statement buffer (as base64 JSON) to the local Python
+ * extraction route POST /internal/v1/statements/extract over loopback HMAC auth.
+ *
+ * @param {object} params
+ * @param {Buffer} params.fileBuffer
+ * @param {string} params.fileFormat
+ * @param {string|null} [params.password]
+ * @param {object} [options]
+ * @returns {Promise<object>}
+ */
+async function extractStatementViaService(
+  { fileBuffer, fileFormat, password = null } = {},
+  options = {}
+) {
+  if (!Buffer.isBuffer(fileBuffer) || fileBuffer.length === 0) {
+    throw new AiMicroserviceError('Statement buffer is empty.', {
+      code: 'EMPTY_STATEMENT_BUFFER',
+      statusCode: 400,
+    });
+  }
+  const payload = {
+    file_format: String(fileFormat || '').trim().toLowerCase(),
+    file_base64: fileBuffer.toString('base64'),
+  };
+  if (typeof password === 'string' && password.length > 0) {
+    payload.password = password;
+  }
+
+  return sendAuthenticatedRequest('POST', '/internal/v1/statements/extract', {
+    timeoutMs: STATEMENT_EXTRACT_TIMEOUT_MS,
+    throwOnError: false,
+    ...options,
+    body: payload,
+  });
+}
+
 module.exports = {
   // Error class
   AiMicroserviceError,
@@ -634,11 +680,13 @@ module.exports = {
   checkLiveness,
   getModelRegistryStatus,
   classifyPersonalTransaction,
+  extractStatementViaService,
 
   // Constants
   DEFAULT_MICROSERVICE_URL,
   DEFAULT_TIMEOUT_MS,
   PERSONAL_CLASSIFY_TIMEOUT_MS,
+  STATEMENT_EXTRACT_TIMEOUT_MS,
   MIN_SECRET_KEY_LENGTH,
   ALLOWED_METHODS,
 };

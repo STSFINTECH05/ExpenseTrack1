@@ -1,6 +1,38 @@
 node_modules/
 .env
+.env.*
+!.env.example
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .DS_Store
+
+# Keys, Certificates & Credentials
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.jks
+*.keystore
+secrets/
+
+# Real Bank Statements, Uploads & Sample Data
+sample-data/
+uploads/
+statements/
+bank-statements/
+*.pdf
+*.csv
+*.xlsx
+*.xls
+
+# Database Dumps & Backups
+*.dump
+*.sql.dump
+*.sql.gz
+*.bak
+*.backup
+*.phase1-backup
+backups/

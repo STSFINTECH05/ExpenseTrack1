@@ -15,6 +15,7 @@
 
 const assert = require('assert');
 const pool = require('../db');
+const { assertTestDatabase, createRandomArgon2Hash } = require('./testDbGuard');
 const {
   processChatMessage,
   isRecurringExpensesQuery,
@@ -78,6 +79,7 @@ async function runTests() {
   let passedCount = 0;
 
   try {
+    await assertTestDatabase(pool);
     console.log('\n======================================================');
     console.log('Phase 2.9: Conversational Recurring Obligations Test Suite');
     console.log('======================================================\n');
@@ -160,20 +162,22 @@ async function runTests() {
 
     // Seed isolated test users in PostgreSQL
     const ts = Date.now();
+    const hashA = await createRandomArgon2Hash();
     const resUserA = await client.query(
       `INSERT INTO users (full_name, name, email, password_hash)
-       VALUES ('Phase29 User A', 'User A', $1, 'hash123')
+       VALUES ('Phase29 User A', 'User A', $1, $2)
        RETURNING id`,
-      [`phase29_a_${ts}@stsfintech.com`]
+      [`phase29_a_${ts}@stsfintech.com`, hashA]
     );
     const userA = resUserA.rows[0].id;
     createdUserIds.push(userA);
 
+    const hashB = await createRandomArgon2Hash();
     const resUserB = await client.query(
       `INSERT INTO users (full_name, name, email, password_hash)
-       VALUES ('Phase29 User B', 'User B', $1, 'hash123')
+       VALUES ('Phase29 User B', 'User B', $1, $2)
        RETURNING id`,
-      [`phase29_b_${ts}@stsfintech.com`]
+      [`phase29_b_${ts}@stsfintech.com`, hashB]
     );
     const userB = resUserB.rows[0].id;
     createdUserIds.push(userB);

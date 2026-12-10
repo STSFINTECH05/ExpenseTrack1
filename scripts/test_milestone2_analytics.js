@@ -20,7 +20,9 @@
  */
 
 const assert = require('assert');
+const app = require('../server');
 const pool = require('../db');
+const { startIsolatedTestServer } = require('./testDbGuard');
 const {
   getFinancialHealthScore,
   getMonthEndProjection,
@@ -29,7 +31,25 @@ const {
   calculateBudgetRecommendationsFromMetrics,
 } = require('../services/aiIntelligence.service');
 
-const BASE_URL = 'http://localhost:5000';
+let BASE_URL = null;
+
+function getIstDateString(date = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
+function shiftDateString(dateStr, deltaDays) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
 
 // Cookie & CSRF jar for requests
 class SessionClient {
@@ -107,6 +127,9 @@ async function runTests() {
   console.log('🚀 STS FINTECH - MILESTONE 2: FINANCIAL INTELLIGENCE VERIFICATION SUITE');
   console.log('========================================================================\n');
 
+  const testServer = await startIsolatedTestServer(app, pool);
+  BASE_URL = testServer.baseUrl;
+
   const timestamp = Date.now();
   const userAEmail = `m2_user_a_${timestamp}@stsfintech.com`;
   const userBEmail = `m2_user_b_${timestamp}@stsfintech.com`;
@@ -160,9 +183,8 @@ async function runTests() {
     // Populate User A Financial Ledger
     // -------------------------------------------------------------------------
     console.log('▶ Populating User A with controlled financial ledger entries...');
-    const today = new Date().toISOString().split('T')[0];
-    const fiveDaysAgo = new Date(Date.now() - 5 * 86400000).toISOString().split('T')[0];
-    const twentyDaysAgo = new Date(Date.now() - 20 * 86400000).toISOString().split('T')[0];
+    const today = getIstDateString();
+    const twentyDaysAgo = shiftDateString(today, -20);
 
     // Income entries
     await clientA.fetch('/api/segregation', {
@@ -171,7 +193,7 @@ async function runTests() {
     });
     await clientA.fetch('/api/segregation', {
       method: 'POST',
-      body: { type: 'additional_income', name: 'Consulting Gig', amount: 20000, category: 'Consulting', date: fiveDaysAgo },
+      body: { type: 'additional_income', name: 'Consulting Gig', amount: 20000, category: 'Consulting', date: today },
     });
 
     // Expense entries
@@ -181,7 +203,7 @@ async function runTests() {
     });
     await clientA.fetch('/api/segregation', {
       method: 'POST',
-      body: { type: 'additional_expense', name: 'Gourmet Dining', amount: 5000, category: 'Food & Dining', date: fiveDaysAgo },
+      body: { type: 'additional_expense', name: 'Gourmet Dining', amount: 5000, category: 'Food & Dining', date: today },
     });
     await clientA.fetch('/api/segregation', {
       method: 'POST',
@@ -193,11 +215,18 @@ async function runTests() {
     // -------------------------------------------------------------------------
     // TEST 13: Duplicate-Counting Protection Check
     // -------------------------------------------------------------------------
-    console.log('▶ [TEST 13] Verifying no duplicate counting between segregation & finance_records...');
+    console.log('▶ [TEST 13] Verifying single-ledger write & zero duplicate counting between segregation & finance_records...');
     const countSeg = await pool.query('SELECT COUNT(*) FROM segregation WHERE user_id = $1;', [userAId]);
     const countFin = await pool.query('SELECT COUNT(*) FROM finance_records WHERE user_id = $1;', [userAId]);
     assert.strictEqual(parseInt(countSeg.rows[0].count, 10), 5);
-    assert.strictEqual(parseInt(countFin.rows[0].count, 10), 5);
+    assert.strictEqual(parseInt(countFin.rows[0].count, 10), 0, 'Single-ledger segregation writes must not dual-write finance_records');
+
+    // Insert an unlinked legacy row into finance_records and verify analytics completely ignores it
+    await pool.query(
+      `INSERT INTO finance_records (type, name, description, date, time, schedule, category, associated_wallet, amount, user_id)
+       VALUES ('additional_expense', 'Legacy Ignored Row', 'Must not count', $2, '10:00', 'One-time', 'General', 'Primary Wallet', 99999, $1);`,
+      [userAId, today]
+    );
 
     const a30d = await clientA.fetch('/api/ai/analytics?period=30d');
     const a30dJson = await a30d.json();
@@ -256,8 +285,20 @@ async function runTests() {
     const yRes = await clientA.fetch('/api/ai/analytics?period=yearly');
     const yJson = await yRes.json();
     assert.strictEqual(yJson.period, 'yearly');
-    assert.strictEqual(yJson.summary.totalIncome, 100000);
-    assert.strictEqual(yJson.summary.totalExpenses, 33500);
+    if (twentyDaysAgo.slice(0, 4) === today.slice(0, 4)) {
+      assert.strictEqual(yJson.summary.totalIncome, 100000);
+      assert.strictEqual(yJson.summary.totalExpenses, 33500);
+    } else {
+      assert.strictEqual(yJson.summary.totalIncome, 20000);
+      assert.strictEqual(yJson.summary.totalExpenses, 8500);
+      const prevYear = twentyDaysAgo.slice(0, 4);
+      const prevYRes = await clientA.fetch(
+        `/api/ai/analytics?period=custom&start_date=${prevYear}-01-01&end_date=${prevYear}-12-31`
+      );
+      const prevYJson = await prevYRes.json();
+      assert.strictEqual(prevYJson.summary.totalIncome, 80000);
+      assert.strictEqual(prevYJson.summary.totalExpenses, 25000);
+    }
 
     const yCompRes = await clientA.fetch('/api/ai/comparison/yearly');
     const yCompJson = await yCompRes.json();
@@ -520,10 +561,8 @@ async function runTests() {
     console.log('  ✔ Zero spending safely yields 0 run-rate and 0 projected expense.\n');
 
     console.log('▶ [STEP 2.1 - TEST 13] Verifying Future-Dated Transactions Excluded from Actual Run-Rate...');
-    const futureDate = new Date();
-    futureDate.setDate(futureDate.getDate() + 2);
-    const futureDateStr = futureDate.toISOString().split('T')[0];
-    const isFutureInCurrentMonth = futureDate.getMonth() === new Date().getMonth();
+    const futureDateStr = shiftDateString(today, 2);
+    const isFutureInCurrentMonth = futureDateStr.slice(0, 7) === today.slice(0, 7);
 
     if (isFutureInCurrentMonth) {
       await clientA.fetch('/api/segregation', {
@@ -676,6 +715,8 @@ async function runTests() {
     } catch (cleanErr) {
       console.warn('Cleanup warning:', cleanErr.message);
     }
+    await testServer.close();
+    await pool.end().catch(() => {});
   }
 }
 

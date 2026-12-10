@@ -7,14 +7,14 @@
  * - CREATE_FIXED_EXPENSE  -> fixed_expense
  * - CREATE_INCOME         -> additional_income
  * - CREATE_FIXED_INCOME   -> fixed_income
- * - UPDATE_TRANSACTION    -> atomic update on segregation & finance_records
- * - DELETE_TRANSACTION    -> atomic deletion from segregation & finance_records
+ * - UPDATE_TRANSACTION    -> atomic update on segregation
+ * - DELETE_TRANSACTION    -> atomic deletion from segregation
  *
  * SECURITY INVARIANTS:
  * 1. ZERO UNCONFIRMED MUTATIONS: The AI assistant never executes mutations independently.
  * 2. SINGLE-USE LIFECYCLE: Pending actions have an explicit lifecycle (pending -> executed | cancelled | expired).
  * 3. ATOMIC TRANSACTIONS: Uses PostgreSQL transactions (BEGIN/COMMIT/ROLLBACK) with FOR UPDATE row-locking.
- * 4. DUAL-WRITE CONSISTENCY: Preserves exact synchronization between segregation and finance_records.
+ * 4. SINGLE LEDGER OF RECORD: Writes strictly to `segregation` (`finance_records` is legacy-preserved, never dual-written).
  * 5. REPLAY & DOUBLE-CLICK PROTECTION: Idempotent or atomic single-use state transitions prevent re-execution.
  * 6. USER ISOLATION: User ID is derived strictly from server-side session (req.user.id).
  * 7. CLIENT-TAMPER PROOF: Action payload executed is retrieved strictly from the server database, NOT client body.
@@ -756,20 +756,13 @@ async function confirmPendingAction(userId, actionId) {
         userId,
       ];
 
-      // Primary write to segregation
+      // Single canonical write to segregation
       const insertSegQuery = `
-        INSERT INTO segregation (type, name, description, date, time, schedule, category, associated_wallet, amount, user_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        RETURNING id, type, name, description, date, time, schedule, category, associated_wallet, amount, user_id, created_at;
+        INSERT INTO segregation (type, name, description, date, time, schedule, category, associated_wallet, amount, user_id, source_type)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'ai_assistant')
+        RETURNING id, type, flow_type, flow_nature, excluded_from_totals, source_type, is_user_edited, name, description, date, time, schedule, category, associated_wallet, amount, user_id, created_at;
       `;
       const segRes = await client.query(insertSegQuery, insertParams);
-
-      // Dual-write to finance_records for consistency
-      const insertFinQuery = `
-        INSERT INTO finance_records (type, name, description, date, time, schedule, category, associated_wallet, amount, user_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);
-      `;
-      await client.query(insertFinQuery, insertParams);
 
       executionResult = {
         action: actionType,
@@ -818,7 +811,7 @@ async function confirmPendingAction(userId, actionId) {
       const finalName = payload.name !== undefined && payload.name.trim().length > 0 ? payload.name.trim() : current.name;
       const finalAmount = payload.amount !== undefined ? validateFinancialAmount(payload.amount, 'Updated amount') : parseFloat(current.amount);
       const finalDescription = payload.description !== undefined ? payload.description.trim() : (current.description || '');
-      const finalDate = payload.date !== undefined ? validateCalendarDate(payload.date).date : (current.date ? current.date.toISOString().split('T')[0] : new Date().toISOString().split('T')[0]);
+      const finalDate = payload.date !== undefined ? validateCalendarDate(payload.date).date : formatCalendarDate(current.date);
       const finalTime = payload.time !== undefined ? validateTime(payload.time).time : (current.time || '12:00');
       const finalSchedule = payload.schedule !== undefined ? payload.schedule : (current.schedule || 'One-time');
       const finalCategory = payload.category !== undefined ? payload.category.trim() : (current.category || 'General');
@@ -837,48 +830,23 @@ async function confirmPendingAction(userId, actionId) {
         userId,
       ];
 
-      // Primary update on segregation
+      // Primary update on segregation (never writes/fallbacks to finance_records)
       const updateSegQuery = `
         UPDATE segregation
-        SET name = $1, description = $2, date = $3, time = $4, schedule = $5, category = $6, associated_wallet = $7, amount = $8
+        SET name = $1,
+            description = $2,
+            date = $3,
+            time = $4,
+            schedule = $5,
+            category = $6,
+            associated_wallet = $7,
+            amount = $8,
+            is_user_edited = TRUE,
+            updated_at = CURRENT_TIMESTAMP
         WHERE id = $9 AND user_id = $10
-        RETURNING id, type, name, description, date, time, schedule, category, associated_wallet, amount, user_id, created_at;
+        RETURNING id, type, flow_type, flow_nature, excluded_from_totals, source_type, is_user_edited, name, description, date, time, schedule, category, associated_wallet, amount, user_id, created_at;
       `;
       const updateRes = await client.query(updateSegQuery, updateParams);
-
-      // Dual-sync update to finance_records (by id, or matching previous record attributes if id differed)
-      const updateFinQuery = `
-        UPDATE finance_records
-        SET name = $1, description = $2, date = $3, time = $4, schedule = $5, category = $6, associated_wallet = $7, amount = $8
-        WHERE id = $9 AND user_id = $10;
-      `;
-      const finRes = await client.query(updateFinQuery, updateParams);
-      if (finRes.rowCount === 0 && current) {
-        const fallbackFinQuery = `
-          UPDATE finance_records
-          SET name = $1, description = $2, date = $3, time = $4, schedule = $5, category = $6, associated_wallet = $7, amount = $8
-          WHERE user_id = $9 AND name = $10 AND ROUND(amount::numeric, 2) = ROUND($11::numeric, 2)
-          AND id IN (
-            SELECT id FROM finance_records
-            WHERE user_id = $9 AND name = $10 AND ROUND(amount::numeric, 2) = ROUND($11::numeric, 2)
-            ORDER BY id DESC
-            LIMIT 1
-          );
-        `;
-        await client.query(fallbackFinQuery, [
-          finalName,
-          finalDescription,
-          finalDate,
-          finalTime,
-          finalSchedule,
-          finalCategory,
-          finalWallet,
-          finalAmount,
-          userId,
-          current.name,
-          current.amount,
-        ]);
-      }
 
       executionResult = {
         action: actionType,
@@ -923,24 +891,8 @@ async function confirmPendingAction(userId, actionId) {
 
       assertRecordNotStale(current, orig, 'deletion');
 
-      // Delete from segregation
+      // Delete strictly from segregation
       await client.query(`DELETE FROM segregation WHERE id = $1 AND user_id = $2;`, [targetId, userId]);
-
-      // Delete from finance_records (by id or matching attributes)
-      const delFin = await client.query(`DELETE FROM finance_records WHERE id = $1 AND user_id = $2;`, [targetId, userId]);
-      if (delFin.rowCount === 0 && current) {
-        await client.query(
-          `DELETE FROM finance_records
-           WHERE user_id = $1 AND name = $2 AND ROUND(amount::numeric, 2) = ROUND($3::numeric, 2)
-           AND id IN (
-             SELECT id FROM finance_records
-             WHERE user_id = $1 AND name = $2 AND ROUND(amount::numeric, 2) = ROUND($3::numeric, 2)
-             ORDER BY id DESC
-             LIMIT 1
-           );`,
-          [userId, current.name, current.amount]
-        );
-      }
 
       executionResult = {
         action: actionType,

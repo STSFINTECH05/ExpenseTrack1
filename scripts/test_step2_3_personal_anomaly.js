@@ -7,7 +7,9 @@
  */
 
 const assert = require('assert');
+const app = require('../server');
 const pool = require('../db');
+const { startIsolatedTestServer, createRandomArgon2Hash } = require('./testDbGuard');
 const {
   evaluateTransactionAgainstHistory,
   getRecentSpendingVariance,
@@ -40,7 +42,7 @@ const {
   sanitizeSpendingVariancePayload,
 } = require('../services/aiChatbot.service');
 
-const BASE_URL = process.env.TEST_BASE_URL || 'http://localhost:5000';
+let BASE_URL = null;
 
 // Cookie & CSRF jar for HTTP requests
 class SessionClient {
@@ -121,19 +123,21 @@ async function setupTestUsers() {
   const client = await pool.connect();
   try {
     const ts = Date.now();
+    const hashA = await createRandomArgon2Hash();
     const resA = await client.query(
       `INSERT INTO users (full_name, name, email, password_hash)
-       VALUES ('Personal Anomaly User A', 'User A', $1, 'hash123')
+       VALUES ('Personal Anomaly User A', 'User A', $1, $2)
        RETURNING id`,
-      [`anomaly_test_a_${ts}@stsfintech.com`]
+      [`anomaly_test_a_${ts}@stsfintech.com`, hashA]
     );
     userA = resA.rows[0].id;
 
+    const hashB = await createRandomArgon2Hash();
     const resB = await client.query(
       `INSERT INTO users (full_name, name, email, password_hash)
-       VALUES ('Personal Anomaly User B', 'User B', $1, 'hash123')
+       VALUES ('Personal Anomaly User B', 'User B', $1, $2)
        RETURNING id`,
-      [`anomaly_test_b_${ts}@stsfintech.com`]
+      [`anomaly_test_b_${ts}@stsfintech.com`, hashB]
     );
     userB = resB.rows[0].id;
   } finally {
@@ -164,6 +168,8 @@ async function runTests() {
   console.log('STS FINTECH – Step 2.3.2.1: Personal Deterministic Outlier Engine Tests');
   console.log('========================================================================\n');
 
+  const testServer = await startIsolatedTestServer(app, pool);
+  BASE_URL = testServer.baseUrl;
   await setupTestUsers();
   const client = await pool.connect();
   let passedCount = 0;
@@ -1787,6 +1793,8 @@ async function runTests() {
   } finally {
     client.release();
     await cleanupTestUsers();
+    await testServer.close();
+    await pool.end().catch(() => {});
   }
 }
 

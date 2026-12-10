@@ -1,0 +1,38 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Keys, Certificates & Credentials
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.jks
+*.keystore
+secrets/
+*secret*.json
+*credentials*.json
+
+# Real Bank Statements, Uploads & Sample Data
+sample-data/
+uploads/
+statements/
+bank-statements/
+*.pdf
+*.csv
+*.xlsx
+*.xls
+*.heic
+*.heif
+
+# Database Dumps & Backups
+*.dump
+*.sql.dump
+*.sql.gz
+*.bak
+*.backup
+*.phase1-backup
+backups/

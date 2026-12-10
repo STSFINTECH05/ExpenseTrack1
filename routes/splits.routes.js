@@ -1,6 +1,7 @@
 const express = require('express');
 const pool = require('../db');
 const authenticate = require('../middleware/authenticate');
+const { getIstTodayString } = require('../utils/istDate');
 
 const router = express.Router();
 
@@ -694,7 +695,7 @@ router.post('/groups/:groupId/expenses', authenticate, async (req, res) => {
       }
     }
 
-    const cleanDate = expense_date || new Date().toISOString().split('T')[0];
+    const cleanDate = expense_date || getIstTodayString();
 
     // Insert expense
     const insertExpense = `
