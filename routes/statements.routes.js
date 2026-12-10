@@ -378,8 +378,10 @@ function createStatementsRouter({ uploadMaxPerWindow = 40, actionMaxPerWindow = 
   router.post('/:id/post', actionLimiter, async (req, res) => {
     try {
       const acknowledgeChainVerified = req.body?.acknowledgeChainVerified === true;
+      const allowMismatch = req.body?.allowMismatch === true || req.body?.force === true;
       const result = await postStatementToLedgerForUser(req.user.id, req.params.id, {
         acknowledgeChainVerified,
+        allowMismatch,
       });
       return res.status(200).json({
         success: true,

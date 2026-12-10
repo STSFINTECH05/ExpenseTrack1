@@ -494,6 +494,11 @@ async function getPostingPreviewForUser(userId, statementId) {
       (isChainVerified ? 'tail not independently verified' : null),
     openingVerificationNote: stmt.reconciliation_details?.openingVerificationNote || null,
     canPost: blockingReasons.length === 0,
+    canPostWithMismatchOverride:
+      reconcStatus === 'mismatch' &&
+      ledgerPostingEnabled &&
+      isClassified &&
+      unresolvedReview.length === 0,
     blockingReasons,
     alreadyPostedCount: alreadyPosted.length,
     rowsToPostCount: rowsToPost.length,
@@ -532,7 +537,7 @@ async function getPostingPreviewForUser(userId, statementId) {
 async function postStatementToLedgerForUser(
   userId,
   statementId,
-  { injectFailureAtRowIndex = null, acknowledgeChainVerified = false } = {}
+  { injectFailureAtRowIndex = null, acknowledgeChainVerified = false, allowMismatch = false } = {}
 ) {
   assertLedgerPostingEnabled();
   const validStmtId = assertUuid(statementId, 'statement ID');
@@ -555,6 +560,7 @@ async function postStatementToLedgerForUser(
     } = analysis;
 
     const reconcStatus = stmt.reconciliation_status || 'unverified';
+    const postedWithMismatch = reconcStatus === 'mismatch' && allowMismatch === true;
     if (reconcStatus === 'chain_verified') {
       if (acknowledgeChainVerified !== true) {
         throw new StatementPostingError(
@@ -567,7 +573,7 @@ async function postStatementToLedgerForUser(
           }
         );
       }
-    } else if (reconcStatus !== 'verified') {
+    } else if (reconcStatus !== 'verified' && !postedWithMismatch) {
       throw new StatementPostingError(
         'STATEMENT_NOT_VERIFIED',
         buildReconciliationBlockingMessage(stmt),
@@ -634,6 +640,11 @@ async function postStatementToLedgerForUser(
               idempotentOrAllDuplicate: true,
               reconciliationStatus: reconcStatus,
               acknowledgedChainVerified: reconcStatus === 'chain_verified',
+              posted_with_mismatch: postedWithMismatch,
+              postedWithMismatch,
+              ...(postedWithMismatch
+                ? { note: 'Posted with user confirmation despite balance reconciliation mismatch.' }
+                : {}),
             }),
           ]
         );
@@ -644,6 +655,7 @@ async function postStatementToLedgerForUser(
         alreadyPosted: alreadyPosted.length > 0,
         importJobId: stmt.last_posted_import_job_id || null,
         statementId: validStmtId,
+        postedWithMismatch,
         rowsPosted: 0,
         rowsSkippedDuplicate: duplicatesToSkip.length,
         rowsSkippedReview: skippedReview.length,
@@ -826,6 +838,11 @@ async function postStatementToLedgerForUser(
           statementStatus: nextStmtStatus,
           reconciliationStatus: reconcStatus,
           acknowledgedChainVerified: reconcStatus === 'chain_verified',
+          posted_with_mismatch: postedWithMismatch,
+          postedWithMismatch,
+          ...(postedWithMismatch
+            ? { note: 'Posted with user confirmation despite balance reconciliation mismatch.' }
+            : {}),
         }),
       ]
     );
@@ -837,6 +854,7 @@ async function postStatementToLedgerForUser(
       importJobId: postJobId,
       statementId: validStmtId,
       status: nextStmtStatus,
+      postedWithMismatch,
       rowsPosted: postedCount,
       rowsSkippedDuplicate: duplicatesToSkip.length,
       rowsSkippedReview: skippedReview.length,
