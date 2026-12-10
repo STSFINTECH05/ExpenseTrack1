@@ -1,6 +1,5 @@
 const crypto = require('crypto');
 const zlib = require('zlib');
-const OpenAI = require('openai');
 const { PDFParse, PasswordException } = require('pdf-parse');
 const { parse: parseCsvSync } = require('csv-parse/sync');
 const pool = require('../db');
@@ -14,7 +13,6 @@ const {
   extractStatementViaService,
   isMicroserviceUnreachableError,
 } = require('./aiMicroserviceClient.service');
-const { assertGroqUrl, getGroqConfig } = require('./groqProvider.service');
 const {
   evaluateStatementAccuracy,
   isValidIsoDate,
@@ -585,7 +583,7 @@ async function extractStatementForUser(userId, statementId, { password = null } 
   }
 
   // Delegate parsing to local Python extraction microservice over loopback HMAC first;
-  // automatically fall back to built-in Node.js PDF/CSV/Excel + Groq extraction when unreachable.
+  // automatically fall back to pure deterministic Node.js PDF/CSV/Excel extraction when unreachable.
   let pyResp = null;
   try {
     pyResp = await extractStatementViaService({
@@ -610,7 +608,7 @@ async function extractStatementForUser(userId, statementId, { password = null } 
     if (isMicroserviceUnreachableError(microErr)) {
       const reason = microErr.code || microErr.message || 'MICROSERVICE_UNAVAILABLE';
       console.warn(
-        `⚠️ [STS FINTECH STATEMENTS] AI microservice unreachable (${reason}); falling back to Node.js + Groq statement extraction.`
+        `⚠️ [STS FINTECH STATEMENTS] AI microservice unreachable (${reason}); using deterministic Node.js statement extraction.`
       );
       pyResp = await extractStatementViaNodeFallback({
         fileBuffer,
@@ -1070,8 +1068,8 @@ async function getStatementPreviewForUser(userId, statementId) {
 }
 
 // ===========================================================================
-// Built-In Node.js + Groq Fallback Extraction (PDF, CSV, XLS, XLSX)
-// Triggered ONLY when STS_AI_MICROSERVICE_URL is unreachable / timed out.
+// Built-In Deterministic Node.js Extraction (PDF, CSV, XLS, XLSX)
+// Triggered when STS_AI_MICROSERVICE_URL is unreachable / timed out.
 // ===========================================================================
 
 const MONTH_MAP = {
@@ -1549,526 +1547,258 @@ async function extractRawContentFromBuffer(fileBuffer, fileFormat, password = nu
   );
 }
 
-const GROQ_PREFERRED_STATEMENT_MODELS = [
-  'llama-3.3-70b-versatile',
-  'meta-llama/llama-4-scout-17b-16e-instruct',
-  'meta-llama/llama-4-maverick-17b-128e-instruct',
-  'qwen/qwen3-32b',
-  'llama3-70b-8192',
-  'gemma2-9b-it',
-  'mixtral-8x7b-32768',
-];
-const GROQ_EXCLUDED_MODEL_REGEX =
-  /orpheus|canopylabs|whisper|tts|guard|safeguard|playai|distil-whisper|deepseek-r1|gpt-oss|compound/i;
-const GROQ_MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
-const GROQ_STATEMENT_MAX_TOKENS = 8192;
-const GROQ_STATEMENT_TEMPERATURE = 0.1;
+const PDF_LINE_DATE_PREFIX_REGEX =
+  /^(?:\d{1,4}\s+)?((?:\d{4}[-/]\d{1,2}[-/]\d{1,2})|(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})|(?:\d{1,2}[\s-]+[A-Za-z]{3,9}[\s,-]+\d{2,4}))(?:\s+(.*))?$/;
 
-const groqModelsCache = new Map();
+const PDF_LEADING_SECOND_DATE_REGEX =
+  /^((?:\d{4}[-/]\d{1,2}[-/]\d{1,2})|(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})|(?:\d{1,2}[\s-]+[A-Za-z]{3,9}[\s,-]+\d{2,4}))(?:\s+(.*))?$/;
 
-function rankGroqStatementModels(rawModels, envOverrideModel = '') {
-  const seen = new Set();
-  const availableIds = [];
+const PDF_MONEY_TOKEN_REGEX =
+  /(?:^|[\s|])((?:[+-]?\s*(?:₹|INR|RS\.?)?\s*(?:\d{1,3}(?:,\d{2,3})+|\d+)\.\d{1,3}(?:\s*(?:CR|DR)\.?)?|\(\s*(?:₹|INR|RS\.?)?\s*[\d,]+\.\d{1,3}\s*\)|[+-]?\s*(?:₹|INR|RS\.?)\s*[\d,]+(?:\.\d{1,3})?(?:\s*(?:CR|DR)\.?)?|(?:₹|INR|RS\.?)?\s*(?:\d{1,3}(?:,\d{2,3})+|\d+)(?:\.\d{1,3})?\s*(?:CR|DR)\.?))(?=$|[\s|])/gi;
 
-  for (const item of Array.isArray(rawModels) ? rawModels : []) {
-    const id = typeof item === 'string' ? item.trim() : String(item?.id || '').trim();
-    if (!id) continue;
-    if (item && typeof item === 'object' && item.active === false) continue;
-    if (GROQ_EXCLUDED_MODEL_REGEX.test(id)) continue;
-    if (!seen.has(id)) {
-      seen.add(id);
-      availableIds.push(id);
+const PDF_BOILERPLATE_LINE_REGEX =
+  /^(?:page\s+\d+(?:\s*(?:of|\/)\s*\d+)?|this\s+is\s+a\s+computer\s+generated|generated\s+(?:on|at)\b|printed\s+(?:on|at)\b|statement\s+(?:of\s+account|period|summary)|account\s+(?:no|number|name|holder|type|status)|ifsc\s*:|micr\s*:|branch\s*:|customer\s+(?:id|name)|cif\s*(?:no|id)?\s*:|nominee\b|\*{3,}|-{4,}|={4,})/i;
+
+function scanStatementMetaFromText(spaceLine, commaLine, meta) {
+  const periodM =
+    /(?:statement\s*period|period|from)\s*[:\-]?\s*(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}[\s-]+[A-Za-z]{3,9}[\s,-]+\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2})\s*(?:to|-)\s*(\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}[\s-]+[A-Za-z]{3,9}[\s,-]+\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2})/i.exec(
+      spaceLine
+    );
+  if (periodM) {
+    const ps = normalizeFallbackIsoDate(periodM[1]);
+    const pe = normalizeFallbackIsoDate(periodM[2]);
+    if (ps && (!meta.period_start || ps < meta.period_start)) meta.period_start = ps;
+    if (pe && (!meta.period_end || pe > meta.period_end)) meta.period_end = pe;
+  }
+
+  const openM =
+    /(?:opening\s*balance|opening\s*bal\.?|brought\s*forward|b\/f)\s*[:\-]?\s*,?\s*(?:INR|RS\.?|₹)?\s*([+-]?\s*[\d,]+(?:\.\d+)?(?:\s*(?:CR|DR)\.?)?)/i.exec(
+      commaLine
+    );
+  if (openM) {
+    const val = normalizeFallbackDecimalString(openM[1], { allowNegative: true });
+    if (val !== null) {
+      meta.opening_balance = val;
+      meta.opening_source = 'printed';
     }
   }
 
-  const ordered = [];
-  const added = new Set();
-
-  const cleanOverride = String(envOverrideModel || '').trim();
-  if (cleanOverride && !GROQ_EXCLUDED_MODEL_REGEX.test(cleanOverride) && seen.has(cleanOverride)) {
-    ordered.push(cleanOverride);
-    added.add(cleanOverride);
-  }
-
-  for (const preferred of GROQ_PREFERRED_STATEMENT_MODELS) {
-    if (seen.has(preferred) && !added.has(preferred)) {
-      ordered.push(preferred);
-      added.add(preferred);
+  const closeM =
+    /(?:closing\s*balance|closing\s*bal\.?|carried\s*forward|c\/f)\s*[:\-]?\s*,?\s*(?:INR|RS\.?|₹)?\s*([+-]?\s*[\d,]+(?:\.\d+)?(?:\s*(?:CR|DR)\.?)?)/i.exec(
+      commaLine
+    );
+  if (closeM) {
+    const val = normalizeFallbackDecimalString(closeM[1], { allowNegative: true });
+    if (val !== null) {
+      meta.closing_balance = val;
+      meta.closing_source = 'printed';
     }
   }
 
-  for (const id of availableIds) {
-    if (!added.has(id)) {
-      ordered.push(id);
-      added.add(id);
+  const clearM =
+    /clear\s*balance\s*[:\-]?\s*,?\s*(?:INR|RS\.?|₹)?\s*([+-]?\s*[\d,]+(?:\.\d+)?(?:\s*(?:CR|DR)\.?)?)/i.exec(
+      commaLine
+    );
+  if (clearM) {
+    const val = normalizeFallbackDecimalString(clearM[1], { allowNegative: true });
+    if (val !== null) {
+      meta.clear_balance = val;
+      if (meta.closing_source !== 'printed') {
+        meta.closing_source = 'printed';
+      }
     }
   }
-
-  return ordered;
 }
 
-async function getAvailableGroqStatementModels({ baseUrl, apiKey }) {
-  const normalizedBase = String(baseUrl || '').replace(/\/+$/, '');
-  const cacheKey = sha256Hex(`${normalizedBase}:${apiKey}`);
-  const cached = groqModelsCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now() && cached.models.length > 0) {
-    return { models: cached.models, cacheKey };
+function isPdfTableHeaderLine(line) {
+  const lower = String(line || '').toLowerCase();
+  const hasDateCol = /\b(txn\s*date|transaction\s*date|value\s*date|post(?:ing)?\s*date|date)\b/.test(
+    lower
+  );
+  const hasDescCol = /\b(particulars|narration|description|details|remarks|transaction\s*details)\b/.test(
+    lower
+  );
+  const hasMoneyCol = /\b(withdrawal|debit|deposit|credit|balance|amount|dr\/cr|chq)\b/.test(lower);
+  return hasDateCol && (hasDescCol || hasMoneyCol);
+}
+
+function detectPdfColumnOrder(line) {
+  const lower = String(line || '').toLowerCase();
+  const debitMatch = /\b(withdrawal|withdrawals|debit|dr\s*amt|paid\s*out)\b/.exec(lower);
+  const creditMatch = /\b(deposit|deposits|credit|cr\s*amt|paid\s*in)\b/.exec(lower);
+  if (debitMatch && creditMatch) {
+    return creditMatch.index < debitMatch.index ? 'deposit_first' : 'debit_first';
   }
+  return null;
+}
 
-  const envStatementModel = (process.env.GROQ_STATEMENT_MODEL || '').trim();
+function inferDirectionFromNarration(narration) {
+  const text = String(narration || '');
+  if (!text) return null;
+  if (
+    /\b(?:UPI\/CR|IMPS\/CR|NEFT\/CR|RTGS\/CR|BY\s+TRANSFER|BY\s+CLG|BY\s+CASH|BY\s+CLEARING|DEPOSIT|SALARY|REFUND|CASHBACK|INTEREST\s+(?:CR|CREDIT|PAID)|REVERSAL|CR\s+TRANSFER|CREDIT)\b/i.test(
+      text
+    ) ||
+    /(?:^|[\s/-])CR(?:$|[\s/-])/i.test(text)
+  ) {
+    return 'credit';
+  }
+  if (
+    /\b(?:UPI\/DR|IMPS\/DR|NEFT\/DR|RTGS\/DR|TO\s+TRANSFER|TO\s+CLG|TO\s+CLEARING|WITHDRAWAL|ATM|ATW|NWD|POS\s|ECOM|EMI|CHARGES|FEE|PENALTY|DR\s+TRANSFER|DEBIT|PAID\s+TO)\b/i.test(
+      text
+    ) ||
+    /(?:^|[\s/-])DR(?:$|[\s/-])/i.test(text)
+  ) {
+    return 'debit';
+  }
+  return null;
+}
 
-  try {
-    const res = await fetch(`${normalizedBase}/models`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(10000),
-    });
-
-    if (res.status === 401) {
-      const authErr = new Error('Groq API authentication failed while listing models.');
-      authErr.status = 401;
-      throw authErr;
-    }
-
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-
-    const payload = await res.json();
-    const ranked = rankGroqStatementModels(payload?.data, envStatementModel);
-    if (ranked.length > 0) {
-      groqModelsCache.set(cacheKey, {
-        models: ranked,
-        expiresAt: Date.now() + GROQ_MODELS_CACHE_TTL_MS,
+function extractMoneyTokensFromBlockText(blockText) {
+  const text = String(blockText || '');
+  const tokens = [];
+  const regex = new RegExp(PDF_MONEY_TOKEN_REGEX.source, 'gi');
+  let m;
+  while ((m = regex.exec(text)) !== null) {
+    const fullMatch = m[0];
+    const token = m[1].trim();
+    const leadingLen = fullMatch.length - m[0].trimStart().length;
+    const start = m.index + leadingLen;
+    const end = m.index + fullMatch.length;
+    const normalized = normalizeFallbackDecimalString(token, { allowNegative: true });
+    if (normalized !== null) {
+      tokens.push({
+        raw: token,
+        normalized,
+        isZero: /^[-+]?0+(?:\.0+)?$/.test(normalized),
+        directionHint: normalizeFallbackDirection(null, token),
+        start,
+        end,
       });
-      return { models: ranked, cacheKey };
     }
-  } catch (err) {
-    if (Number(err?.status) === 401) {
-      throw mapGroqFailureToServiceError(err);
-    }
-    console.warn(
-      `⚠️ [STS FINTECH STATEMENTS] Unable to query Groq /v1/models (${err.message}); falling back to preferred non-reasoning model list.`
-    );
   }
+  return tokens;
+}
+
+function parsePdfTransactionBlock(block, columnOrder = 'debit_first') {
+  const joinedLines = block.lines
+    .map((l) => String(l || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  let body = joinedLines.join(' ').trim();
+
+  // Strip optional Value Date immediately following Transaction Date
+  const secondDateMatch = PDF_LEADING_SECOND_DATE_REGEX.exec(body);
+  if (secondDateMatch && normalizeFallbackIsoDate(secondDateMatch[1])) {
+    body = String(secondDateMatch[2] || '').trim();
+  }
+
+  const tokens = extractMoneyTokensFromBlockText(body);
+  let amountToken = null;
+  let balanceToken = null;
+  let explicitDirection = null;
+  let narrationEndIdx = body.length;
+
+  const isOnlySeparator = (slice) => /^[\s|/\-–—]*(?:CR|DR)?\.?[\s|/\-–—]*$/i.test(slice);
+
+  if (tokens.length >= 3) {
+    const a = tokens[tokens.length - 3];
+    const b = tokens[tokens.length - 2];
+    const c = tokens[tokens.length - 1];
+    const oneZeroOneNonZero = (a.isZero && !b.isZero) || (!a.isZero && b.isZero);
+    if (
+      oneZeroOneNonZero &&
+      isOnlySeparator(body.slice(a.end, b.start)) &&
+      isOnlySeparator(body.slice(b.end, c.start))
+    ) {
+      const debitTok = columnOrder === 'deposit_first' ? b : a;
+      const creditTok = columnOrder === 'deposit_first' ? a : b;
+      if (!debitTok.isZero && creditTok.isZero) {
+        amountToken = debitTok;
+        explicitDirection = 'debit';
+      } else {
+        amountToken = creditTok;
+        explicitDirection = 'credit';
+      }
+      balanceToken = c;
+      narrationEndIdx = a.start;
+    }
+  }
+
+  if (!amountToken && tokens.length >= 2) {
+    const amtTok = tokens[tokens.length - 2];
+    const balTok = tokens[tokens.length - 1];
+    amountToken = amtTok;
+    balanceToken = balTok;
+    explicitDirection = amtTok.directionHint || null;
+    narrationEndIdx = amtTok.start;
+  } else if (!amountToken && tokens.length === 1) {
+    amountToken = tokens[0];
+    explicitDirection = tokens[0].directionHint || null;
+    narrationEndIdx = tokens[0].start;
+  }
+
+  let narration = body.slice(0, narrationEndIdx).replace(/[\s|]+$/g, '').trim();
+  // Also strip trailing standalone DR/CR or value date right before amount columns
+  let trailingMarker = null;
+  const tailMarkerM = /^(.*?)(?:\s+(CR|DR)\.?)$/i.exec(narration);
+  if (tailMarkerM && !/[\/-]$/.test(tailMarkerM[1])) {
+    narration = tailMarkerM[1].trim();
+    trailingMarker = normalizeFallbackDirection(tailMarkerM[2]);
+  }
+  const trailingTailText = body.slice(narrationEndIdx);
+  if (!explicitDirection && !trailingMarker) {
+    const postBalMarker = /\b(CR|DR)\.?\s*$/i.exec(trailingTailText);
+    if (postBalMarker && balanceToken && tokens.length >= 2 && !balanceToken.directionHint) {
+      // Standalone DR/CR at very end of row when no Dr/Cr on amount
+      trailingMarker = normalizeFallbackDirection(postBalMarker[1]);
+    }
+  }
+
+  // Strip trailing inline value date or chq placeholder "-" from narration tail
+  narration = narration
+    .replace(/\s+(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}[\s-]+[A-Za-z]{3,9}[\s,-]+\d{2,4})$/, '')
+    .replace(/\s+[-–—|]+$/, '')
+    .trim();
+
+  if (!narration) {
+    narration = 'Bank Transaction';
+  }
+
+  const direction =
+    explicitDirection || trailingMarker || inferDirectionFromNarration(narration) || null;
+
+  const channel = detectChannel(narration);
+  const normalizedCp = extractAndNormalizeCounterparty(narration, {
+    channel,
+    bankReference: null,
+  });
+
+  const amountVal = amountToken
+    ? normalizeFallbackDecimalString(amountToken.normalized)
+    : null;
+  const balanceVal = balanceToken
+    ? normalizeFallbackDecimalString(balanceToken.normalized, { allowNegative: true })
+    : null;
 
   return {
-    models: [...GROQ_PREFERRED_STATEMENT_MODELS],
-    cacheKey,
+    page_number: block.pageNumber,
+    date: block.txnDate,
+    raw_date_text: block.rawDateText,
+    description: narration,
+    clean_merchant: normalizedCp.normalizedCounterparty || narration,
+    bank_reference: normalizedCp.bankReference || null,
+    flow_type: direction,
+    amount: amountVal,
+    raw_amount_text: amountToken ? amountToken.raw : null,
+    balance: balanceVal,
+    raw_balance_text: balanceToken ? balanceToken.raw : null,
+    _explicitDirection: Boolean(explicitDirection || trailingMarker),
   };
 }
 
-function splitLargeTextBlockByLines(blockText, maxChars) {
-  const trimmed = String(blockText || '').trim();
-  if (!trimmed) return [];
-  if (trimmed.length <= maxChars) return [trimmed];
-  const lines = trimmed.split(/\r?\n/);
-  const parts = [];
-  let buf = [];
-  let bufLen = 0;
-
-  for (const line of lines) {
-    if (buf.length > 0 && bufLen + line.length + 1 > maxChars) {
-      parts.push(buf.join('\n'));
-      buf = [line];
-      bufLen = line.length;
-    } else {
-      buf.push(line);
-      bufLen += line.length + 1;
-    }
-  }
-  if (buf.length > 0) {
-    parts.push(buf.join('\n'));
-  }
-  return parts;
-}
-
-function buildChunksForGroq(rawContent) {
-  const MAX_CHUNK_CHARS = 6000;
-
-  if (Array.isArray(rawContent.pages) && rawContent.pages.length > 0) {
-    const cleanPages = rawContent.pages
-      .map((p, idx) => ({
-        pageNumber: Number(p.pageNumber || idx + 1),
-        text: String(p.text || '').trim(),
-      }))
-      .filter((p) => p.text.length > 0);
-
-    if (cleanPages.length > 0) {
-      const headerContext = cleanPages[0].text
-        .split(/\r?\n/)
-        .slice(0, 20)
-        .join('\n');
-      const chunks = [];
-      let currentBlocks = [];
-      let currentLen = 0;
-
-      const flushChunk = () => {
-        if (currentBlocks.length === 0) return;
-        const body = currentBlocks.join('\n\n');
-        chunks.push({
-          text:
-            chunks.length > 0
-              ? `STATEMENT HEADER CONTEXT (DO NOT DUPLICATE TRANSACTIONS FROM HERE):\n${headerContext}\n\nTRANSACTIONS TO EXTRACT:\n${body}`
-              : body,
-        });
-        currentBlocks = [];
-        currentLen = 0;
-      };
-
-      for (const page of cleanPages) {
-        const pageHeader = `[Page ${page.pageNumber}]`;
-        const pageSegments = splitLargeTextBlockByLines(
-          `${pageHeader}\n${page.text}`,
-          MAX_CHUNK_CHARS
-        );
-        for (const seg of pageSegments) {
-          const block = seg.startsWith('[Page ') ? seg : `${pageHeader}\n${seg}`;
-          if (currentBlocks.length > 0 && currentLen + block.length > MAX_CHUNK_CHARS) {
-            flushChunk();
-          }
-          currentBlocks.push(block);
-          currentLen += block.length;
-        }
-      }
-      flushChunk();
-      return chunks;
-    }
-  }
-
-  const records = Array.isArray(rawContent.records) ? rawContent.records : [];
-  const lines = records
-    .map((row) => row.map((cell) => String(cell ?? '').replace(/\s+/g, ' ').trim()).join(' | '))
-    .filter((line) => line.length > 0);
-  if (lines.length === 0) {
-    return splitLargeTextBlockByLines(String(rawContent.rawText || '').trim(), MAX_CHUNK_CHARS).map(
-      (text) => ({ text })
-    );
-  }
-
-  const headerLines = lines.slice(0, Math.min(10, lines.length)).join('\n');
-  const chunks = [];
-  let batch = [];
-  let batchLen = 0;
-  const MAX_ROWS_PER_CHUNK = 35;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (
-      batch.length > 0 &&
-      (batch.length >= MAX_ROWS_PER_CHUNK || batchLen + line.length > MAX_CHUNK_CHARS)
-    ) {
-      chunks.push({
-        text:
-          chunks.length > 0
-            ? `STATEMENT HEADER CONTEXT (DO NOT DUPLICATE TRANSACTIONS FROM HERE):\n${headerLines}\n\nROWS TO EXTRACT:\n${batch.join('\n')}`
-            : batch.join('\n'),
-      });
-      batch = [line];
-      batchLen = line.length;
-    } else {
-      batch.push(line);
-      batchLen += line.length;
-    }
-  }
-  if (batch.length > 0) {
-    chunks.push({
-      text:
-        chunks.length > 0
-          ? `STATEMENT HEADER CONTEXT (DO NOT DUPLICATE TRANSACTIONS FROM HERE):\n${headerLines}\n\nROWS TO EXTRACT:\n${batch.join('\n')}`
-          : batch.join('\n'),
-    });
-  }
-  return chunks;
-}
-
-function cleanAndRepairJsonText(rawText) {
-  let text = String(rawText || '').trim();
-  if (!text) return '';
-
-  // Strip reasoning blocks emitted by reasoning models (e.g. <think>...</think>)
-  text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-
-  // Strip markdown code fences (```json ... ``` or ``` ... ```)
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
-  if (fenced) {
-    text = fenced[1].trim();
-  } else {
-    text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-  }
-
-  // Isolate outermost JSON object if surrounded by prose
-  const firstBrace = text.indexOf('{');
-  const lastBrace = text.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    text = text.slice(firstBrace, lastBrace + 1);
-  }
-
-  // Remove trailing commas before closing brackets/braces
-  text = text.replace(/,\s*([}\]])/g, '$1');
-  return text;
-}
-
-function extractJsonObjectFromText(rawText) {
-  const cleaned = cleanAndRepairJsonText(rawText);
-  if (!cleaned) {
-    throw new Error('Model response was empty.');
-  }
-
-  try {
-    return JSON.parse(cleaned);
-  } catch (firstErr) {
-    const firstBrace = cleaned.indexOf('{');
-    const lastBrace = cleaned.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      const sliced = cleaned
-        .slice(firstBrace, lastBrace + 1)
-        .replace(/,\s*([}\]])/g, '$1');
-      try {
-        return JSON.parse(sliced);
-      } catch {
-        // fall through
-      }
-    }
-    throw new Error(`Model response did not contain a valid JSON object (${firstErr.message}).`);
-  }
-}
-
-function isGroqJsonValidationOrFormatError(err) {
-  const status = Number(err?.status || err?.statusCode || 0);
-  const code = String(err?.code || err?.error?.code || '').toLowerCase();
-  const msg = String(err?.message || err?.error?.message || '').toLowerCase();
-  if (
-    code === 'json_validate_failed' ||
-    msg.includes('failed to validate json') ||
-    msg.includes('failed_generation') ||
-    msg.includes('response_format') ||
-    msg.includes('json_object')
-  ) {
-    return true;
-  }
-  return status === 400 && msg.includes('json');
-}
-
-function isGroqModelNotFoundError(err) {
-  const status = Number(err?.status || err?.statusCode || 0);
-  const code = String(err?.code || err?.error?.code || '').toLowerCase();
-  const msg = String(err?.message || err?.error?.message || '').toLowerCase();
-  return status === 404 || code === 'model_not_found' || msg.includes('does not exist');
-}
-
-function mapGroqFailureToServiceError(err) {
-  const status = err?.status || err?.statusCode;
-  if (status === 401) {
-    return new StatementExtractionServiceError(
-      'INVALID_GROQ_API_KEY',
-      'Groq API authentication failed during fallback statement extraction.',
-      502
-    );
-  }
-  if (status === 429) {
-    return new StatementExtractionServiceError(
-      'AI_RATE_LIMIT_REACHED',
-      'Groq AI rate limit reached during statement extraction. Please retry shortly.',
-      429
-    );
-  }
-  if (err?.name === 'AbortError' || err?.code === 'ETIMEDOUT' || /timeout/i.test(String(err?.message || ''))) {
-    return new StatementExtractionServiceError(
-      'GROQ_TIMEOUT',
-      'Groq AI statement extraction timed out. Please retry.',
-      504
-    );
-  }
-  return new StatementExtractionServiceError(
-    'GROQ_EXTRACTION_FAILED',
-    `Groq AI fallback statement extraction failed: ${err?.message || 'Unknown error'}`,
-    502
-  );
-}
-
-async function requestGroqStatementChunkJson({
-  groqClient,
-  candidateModels,
-  cacheKey,
-  systemPrompt,
-  userPrompt,
-}) {
-  const models =
-    Array.isArray(candidateModels) && candidateModels.length > 0
-      ? candidateModels
-      : [...GROQ_PREFERRED_STATEMENT_MODELS];
-
-  const attempts = [];
-  for (const model of models) {
-    attempts.push({ model, useJsonFormat: true });
-  }
-  for (const model of models) {
-    attempts.push({ model, useJsonFormat: false });
-  }
-
-  const unavailableModels = new Set();
-  let lastError = null;
-
-  for (let idx = 0; idx < attempts.length; idx++) {
-    const attempt = attempts[idx];
-    if (unavailableModels.has(attempt.model)) {
-      continue;
-    }
-
-    const reqParams = {
-      model: attempt.model,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      temperature: GROQ_STATEMENT_TEMPERATURE,
-      max_tokens: GROQ_STATEMENT_MAX_TOKENS,
-      ...(attempt.useJsonFormat ? { response_format: { type: 'json_object' } } : {}),
-    };
-
-    try {
-      const completion = await groqClient.chat.completions.create(reqParams);
-      const contentStr = completion?.choices?.[0]?.message?.content?.trim() || '';
-      if (!contentStr) {
-        throw new Error('Model response was empty.');
-      }
-      const parsedJson = extractJsonObjectFromText(contentStr);
-      if (parsedJson && typeof parsedJson === 'object') {
-        return parsedJson;
-      }
-      throw new Error('Parsed Groq response was not a JSON object.');
-    } catch (err) {
-      lastError = err;
-      const status = Number(err?.status || err?.statusCode || 0);
-      if (status === 401) {
-        throw mapGroqFailureToServiceError(err);
-      }
-
-      if (isGroqModelNotFoundError(err) || status === 404) {
-        unavailableModels.add(attempt.model);
-        if (cacheKey) {
-          groqModelsCache.delete(cacheKey);
-        }
-      } else if (status === 429) {
-        unavailableModels.add(attempt.model);
-      } else if (status === 400 && !isGroqJsonValidationOrFormatError(err)) {
-        // Non-JSON 400 (e.g., terms acceptance required or unsupported model parameter)
-        unavailableModels.add(attempt.model);
-      }
-
-      const hasViableRemaining = attempts
-        .slice(idx + 1)
-        .some((nextAttempt) => !unavailableModels.has(nextAttempt.model));
-
-      if (status === 429) {
-        if (hasViableRemaining) {
-          console.warn(
-            `⚠️ [STS FINTECH STATEMENTS] Groq model (${attempt.model}) hit rate limit (429); switching to next active model.`
-          );
-          continue;
-        }
-        throw mapGroqFailureToServiceError(err);
-      }
-
-      const recoverable =
-        status === 400 ||
-        status === 404 ||
-        isGroqJsonValidationOrFormatError(err) ||
-        isGroqModelNotFoundError(err) ||
-        /valid JSON object|Model response was empty/i.test(String(err?.message || ''));
-
-      if (recoverable && hasViableRemaining) {
-        console.warn(
-          `⚠️ [STS FINTECH STATEMENTS] Groq chunk attempt (${attempt.model}, json_object=${attempt.useJsonFormat}) failed (${err.message}); trying next fallback attempt.`
-        );
-        continue;
-      }
-
-      if (/valid JSON object|Model response was empty/i.test(String(err?.message || ''))) {
-        throw new StatementExtractionServiceError(
-          'GROQ_INVALID_JSON',
-          `Groq AI returned unparseable statement JSON: ${err.message}`,
-          502
-        );
-      }
-      throw mapGroqFailureToServiceError(err);
-    }
-  }
-
-  throw mapGroqFailureToServiceError(lastError || new Error('Unknown Groq extraction error'));
-}
-
-async function parseExtractedContentWithGroq(rawContent, { bankName = null, accountLast4 = null } = {}) {
-  const groqConfig = getGroqConfig();
-  if (!groqConfig.hasApiKey) {
-    throw new StatementExtractionServiceError(
-      'GROQ_API_KEY_MISSING',
-      'Local statement extraction microservice is unavailable and GROQ_API_KEY is not configured for fallback extraction.',
-      503
-    );
-  }
-
-  assertGroqUrl(groqConfig.baseUrl);
-  const groqClient = new OpenAI({
-    baseURL: groqConfig.baseUrl,
-    apiKey: groqConfig.apiKey,
-    timeout: 45000,
-    maxRetries: 0,
-  });
-
-  // Dynamically select an active non-reasoning chat model from Groq /v1/models (cached 10m)
-  const { models: candidateModels, cacheKey } = await getAvailableGroqStatementModels({
-    baseUrl: groqConfig.baseUrl,
-    apiKey: groqConfig.apiKey,
-  });
-  const chunks = buildChunksForGroq(rawContent);
-  const systemPrompt = [
-    'You are a high-precision financial bank statement parser for an Indian accounting system.',
-    'Return ONLY a valid JSON object matching this exact JSON schema (no markdown fences, no commentary, no extra text):',
-    '{',
-    '  "bank_name": string | null,',
-    '  "account_last4": string | null,',
-    '  "detected_order": "oldest_first" | "newest_first" | "unknown",',
-    '  "metadata": {',
-    '    "period_start": "YYYY-MM-DD" | null,',
-    '    "period_end": "YYYY-MM-DD" | null,',
-    '    "opening_balance": "decimal string without commas or null",',
-    '    "closing_balance": "decimal string without commas or null",',
-    '    "clear_balance": "decimal string without commas or null",',
-    '    "opening_source": "printed" | "none",',
-    '    "closing_source": "printed" | "none"',
-    '  },',
-    '  "rows": [',
-    '    {',
-    '      "page_number": integer,',
-    '      "date": "YYYY-MM-DD",',
-    '      "raw_date_text": "exact date string from statement",',
-    '      "description": "full narration including continuation lines",',
-    '      "clean_merchant": "short merchant or counterparty name",',
-    '      "bank_reference": "UTR/Ref/Cheque number or null",',
-    '      "flow_type": "credit" | "debit",',
-    '      "amount": "exact positive decimal string without commas or currency symbol",',
-    '      "raw_amount_text": "exact amount string from statement",',
-    '      "balance": "exact running balance decimal string without commas or null",',
-    '      "raw_balance_text": "exact balance string from statement or null"',
-    '    }',
-    '  ]',
-    '}',
-    'CRITICAL JSON RULES:',
-    '1. Do NOT round numbers. Preserve exact decimal digits (e.g. "100.125" must stay "100.125"). Remove commas and currency symbols from numeric strings.',
-    '2. Normalize dates to YYYY-MM-DD (Indian statements typically use DD/MM/YYYY or DD-MMM-YYYY).',
-    '3. flow_type must be "credit" (deposit/Cr/income) or "debit" (withdrawal/Dr/expense).',
-    '4. Only populate opening_balance, closing_balance, or clear_balance when explicitly printed in the statement; otherwise set them to null and source to "none".',
-    '5. Merge multi-line continuation descriptions (lines without a date or amount) into the preceding transaction description.',
-    '6. Skip repeated table headers across pages and never invent or omit transactions.',
-  ].join('\n');
-
-  const mergedRows = [];
-  const mergedMeta = {
+function parsePdfPagesDeterministically(rawContent) {
+  const pages = Array.isArray(rawContent.pages) ? rawContent.pages : [];
+  const meta = {
     period_start: null,
     period_end: null,
     opening_balance: null,
@@ -2077,79 +1807,75 @@ async function parseExtractedContentWithGroq(rawContent, { bankName = null, acco
     opening_source: 'none',
     closing_source: 'none',
   };
-  let detectedOrder = 'unknown';
 
-  for (let i = 0; i < chunks.length; i++) {
-    const userPrompt = [
-      'Return ONLY a valid JSON object matching the exact JSON schema from the system instructions.',
-      `File format: ${rawContent.extractionMethod}`,
-      bankName ? `Account bank hint: ${bankName}` : '',
-      accountLast4 ? `Account last4 hint: ${accountLast4}` : '',
-      `Chunk ${i + 1} of ${chunks.length}:`,
-      chunks[i].text,
-    ]
-      .filter(Boolean)
-      .join('\n');
+  let columnOrder = 'debit_first';
+  const blocks = [];
+  let currentBlock = null;
 
-    const parsedJson = await requestGroqStatementChunkJson({
-      groqClient,
-      candidateModels,
-      cacheKey,
-      systemPrompt,
-      userPrompt,
-    });
+  for (const page of pages) {
+    const pageNumber = Number(page.pageNumber || 1);
+    const lines = String(page.text || '').split(/\r?\n/);
 
-    const meta = parsedJson?.metadata && typeof parsedJson.metadata === 'object' ? parsedJson.metadata : {};
-    const ps = normalizeFallbackIsoDate(meta.period_start);
-    const pe = normalizeFallbackIsoDate(meta.period_end);
-    if (ps && (!mergedMeta.period_start || ps < mergedMeta.period_start)) mergedMeta.period_start = ps;
-    if (pe && (!mergedMeta.period_end || pe > mergedMeta.period_end)) mergedMeta.period_end = pe;
+    for (const rawLine of lines) {
+      const line = String(rawLine || '').replace(/\s+/g, ' ').trim();
+      if (!line) continue;
 
-    const ob = normalizeFallbackDecimalString(meta.opening_balance, { allowNegative: true });
-    if (ob !== null && mergedMeta.opening_balance === null && meta.opening_source !== 'derived') {
-      mergedMeta.opening_balance = ob;
-      mergedMeta.opening_source = 'printed';
-    }
+      scanStatementMetaFromText(line, line, meta);
 
-    const cb = normalizeFallbackDecimalString(meta.closing_balance, { allowNegative: true });
-    if (cb !== null && meta.closing_source !== 'derived') {
-      mergedMeta.closing_balance = cb;
-      mergedMeta.closing_source = 'printed';
-    }
-
-    const clr = normalizeFallbackDecimalString(meta.clear_balance, { allowNegative: true });
-    if (clr !== null) {
-      mergedMeta.clear_balance = clr;
-      if (mergedMeta.closing_source !== 'printed') {
-        mergedMeta.closing_source = 'printed';
+      if (isPdfTableHeaderLine(line)) {
+        const detectedOrder = detectPdfColumnOrder(line);
+        if (detectedOrder) columnOrder = detectedOrder;
+        currentBlock = null;
+        continue;
       }
-    }
 
-    if (
-      detectedOrder === 'unknown' &&
-      ['oldest_first', 'newest_first'].includes(parsedJson?.detected_order)
-    ) {
-      detectedOrder = parsedJson.detected_order;
-    }
+      if (
+        PDF_BOILERPLATE_LINE_REGEX.test(line) ||
+        /^(?:opening|closing|clear)\s*bal(?:ance)?\b/i.test(line) ||
+        /^(?:total|grand\s+total|summary)\b/i.test(line)
+      ) {
+        currentBlock = null;
+        continue;
+      }
 
-    const chunkRows = Array.isArray(parsedJson?.rows)
-      ? parsedJson.rows
-      : Array.isArray(parsedJson?.transactions)
-      ? parsedJson.transactions
-      : Array.isArray(parsedJson?.data)
-      ? parsedJson.data
-      : [];
+      const dateMatch = PDF_LINE_DATE_PREFIX_REGEX.exec(line);
+      if (dateMatch) {
+        const iso = normalizeFallbackIsoDate(dateMatch[1]);
+        if (iso) {
+          currentBlock = {
+            pageNumber,
+            rawDateText: dateMatch[1].trim(),
+            txnDate: iso,
+            lines: [String(dateMatch[2] || '').trim()],
+          };
+          blocks.push(currentBlock);
+          continue;
+        }
+      }
 
-    for (const rawRow of chunkRows) {
-      mergedRows.push(rawRow);
+      if (currentBlock) {
+        currentBlock.lines.push(line);
+      }
     }
   }
 
+  const rawRows = blocks
+    .map((b) => parsePdfTransactionBlock(b, columnOrder))
+    .filter((r) => r.amount !== null || r.balance !== null);
+
+  if (rawRows.length === 0) {
+    throw new StatementExtractionServiceError(
+      'UNPARSEABLE_STATEMENT_FORMAT',
+      'No transaction rows could be parsed deterministically from this PDF statement.',
+      422
+    );
+  }
+
   return finalizeFallbackExtractionPayload({
-    extractionMethod: rawContent.extractionMethod,
-    detectedOrder,
-    metadata: mergedMeta,
-    rawRows: mergedRows,
+    extractionMethod: rawContent.extractionMethod || 'pdf_text',
+    detectedOrder: 'unknown',
+    metadata: meta,
+    rawRows,
   });
 }
 
@@ -2157,9 +1883,9 @@ function parseTabularRecordsDeterministically(rawContent) {
   const records = Array.isArray(rawContent.records) ? rawContent.records : [];
   if (records.length === 0) {
     throw new StatementExtractionServiceError(
-      'GROQ_API_KEY_MISSING',
-      'Local statement extraction microservice is unavailable and no tabular rows were found.',
-      503
+      'UNPARSEABLE_STATEMENT_FORMAT',
+      'No tabular rows were found in the uploaded statement file.',
+      422
     );
   }
 
@@ -2182,38 +1908,7 @@ function parseTabularRecordsDeterministically(rawContent) {
     const commaLine = Array.isArray(rowCells)
       ? rowCells.filter(Boolean).join(',')
       : String(rowCells || '');
-
-    const periodM = /period\s*:?\s*([0-9A-Za-z/-]+)\s+(?:to|-)\s+([0-9A-Za-z/-]+)/i.exec(spaceLine);
-    if (periodM) {
-      const ps = normalizeFallbackIsoDate(periodM[1]);
-      const pe = normalizeFallbackIsoDate(periodM[2]);
-      if (ps) meta.period_start = ps;
-      if (pe) meta.period_end = pe;
-    }
-    const openM = /opening\s*balance\s*:?\s*,?\s*([₹$,.\d-]+)/i.exec(commaLine);
-    if (openM) {
-      const val = normalizeFallbackDecimalString(openM[1], { allowNegative: true });
-      if (val !== null) {
-        meta.opening_balance = val;
-        meta.opening_source = 'printed';
-      }
-    }
-    const closeM = /closing\s*balance\s*:?\s*,?\s*([₹$,.\d-]+)/i.exec(commaLine);
-    if (closeM) {
-      const val = normalizeFallbackDecimalString(closeM[1], { allowNegative: true });
-      if (val !== null) {
-        meta.closing_balance = val;
-        meta.closing_source = 'printed';
-      }
-    }
-    const clearM = /clear\s*balance\s*:?\s*,?\s*([₹$,.\d-]+)/i.exec(commaLine);
-    if (clearM) {
-      const val = normalizeFallbackDecimalString(clearM[1], { allowNegative: true });
-      if (val !== null) {
-        meta.clear_balance = val;
-        meta.closing_source = 'printed';
-      }
-    }
+    scanStatementMetaFromText(spaceLine, commaLine, meta);
   };
 
   const detectHeaderMap = (cells) => {
@@ -2221,16 +1916,47 @@ function parseTabularRecordsDeterministically(rawContent) {
     cells.forEach((c, idx) => {
       const h = String(c || '').trim().toLowerCase();
       if (!h) return;
-      if (map.date === undefined && /\b(txn\s*date|transaction\s*date|value\s*date|date)\b/.test(h)) map.date = idx;
-      else if (map.desc === undefined && /\b(particulars|narration|description|details|remarks)\b/.test(h)) map.desc = idx;
-      else if (map.ref === undefined && /\b(ref|utr|cheque|chq|reference)\b/.test(h)) map.ref = idx;
-      else if (map.debit === undefined && /\b(debit|withdrawal|dr\s*amt|paid\s*out)\b/.test(h)) map.debit = idx;
-      else if (map.credit === undefined && /\b(credit|deposit|cr\s*amt|paid\s*in)\b/.test(h)) map.credit = idx;
-      else if (map.drcr === undefined && /\b(dr\/cr|cr\/dr|type|flow)\b/.test(h)) map.drcr = idx;
-      else if (map.amount === undefined && /\b(amount|txn\s*amount)\b/.test(h)) map.amount = idx;
-      else if (map.balance === undefined && /\b(closing\s*bal|closing\s*balance|balance|running\s*bal)\b/.test(h)) map.balance = idx;
+      if (
+        map.date === undefined &&
+        /\b(txn\s*date|transaction\s*date|value\s*date|post(?:ing)?\s*date|date)\b/.test(h)
+      ) {
+        map.date = idx;
+      } else if (
+        map.desc === undefined &&
+        /\b(particulars|narration|description|details|remarks|transaction\s*details)\b/.test(h)
+      ) {
+        map.desc = idx;
+      } else if (map.ref === undefined && /\b(ref|utr|cheque|chq|reference|rrn)\b/.test(h)) {
+        map.ref = idx;
+      } else if (
+        map.debit === undefined &&
+        /\b(debit|debit\s*amt|debit\s*amount|withdrawal|withdrawal\s*amt|dr\s*amt|paid\s*out|dr)\b/.test(
+          h
+        )
+      ) {
+        map.debit = idx;
+      } else if (
+        map.credit === undefined &&
+        /\b(credit|credit\s*amt|credit\s*amount|deposit|deposit\s*amt|cr\s*amt|paid\s*in|cr)\b/.test(
+          h
+        )
+      ) {
+        map.credit = idx;
+      } else if (map.drcr === undefined && /\b(dr\/cr|cr\/dr|type|flow)\b/.test(h)) {
+        map.drcr = idx;
+      } else if (map.amount === undefined && /\b(amount|txn\s*amount|transaction\s*amount)\b/.test(h)) {
+        map.amount = idx;
+      } else if (
+        map.balance === undefined &&
+        /\b(closing\s*bal|closing\s*balance|available\s*balance|balance|running\s*bal)\b/.test(h)
+      ) {
+        map.balance = idx;
+      }
     });
-    if (map.date !== undefined && (map.debit !== undefined || map.credit !== undefined || map.amount !== undefined)) {
+    if (
+      map.date !== undefined &&
+      (map.debit !== undefined || map.credit !== undefined || map.amount !== undefined)
+    ) {
       return map;
     }
     return null;
@@ -2250,9 +1976,9 @@ function parseTabularRecordsDeterministically(rawContent) {
 
   if (headerIdx === -1) {
     throw new StatementExtractionServiceError(
-      'GROQ_API_KEY_MISSING',
-      'Local statement extraction microservice is unavailable and GROQ_API_KEY is not configured to parse this layout.',
-      503
+      'UNPARSEABLE_STATEMENT_FORMAT',
+      'Unable to detect Date / Amount columns in this statement table.',
+      422
     );
   }
 
@@ -2282,7 +2008,16 @@ function parseTabularRecordsDeterministically(rawContent) {
 
     // Continuation line without date or amounts
     if (!rawDate && !debitRaw && !creditRaw && !amtRaw && descCell && rawRows.length > 0) {
-      rawRows[rawRows.length - 1].description = `${rawRows[rawRows.length - 1].description} ${descCell}`.trim();
+      const mergedDesc = `${rawRows[rawRows.length - 1].description} ${descCell}`.trim();
+      const norm = extractAndNormalizeCounterparty(mergedDesc, {
+        channel: detectChannel(mergedDesc),
+        bankReference: rawRows[rawRows.length - 1].bank_reference || null,
+      });
+      rawRows[rawRows.length - 1].description = mergedDesc;
+      rawRows[rawRows.length - 1].clean_merchant = norm.normalizedCounterparty || mergedDesc;
+      if (!rawRows[rawRows.length - 1].bank_reference && norm.bankReference) {
+        rawRows[rawRows.length - 1].bank_reference = norm.bankReference;
+      }
       continue;
     }
 
@@ -2301,16 +2036,22 @@ function parseTabularRecordsDeterministically(rawContent) {
       rawAmountText = creditRaw;
     } else if (amtRaw) {
       rawAmountText = amtRaw;
-      direction = normalizeFallbackDirection(drcrRaw, amtRaw);
+      direction = normalizeFallbackDirection(drcrRaw, amtRaw) || inferDirectionFromNarration(descCell);
     }
+
+    const cleanDesc = descCell || 'Transaction';
+    const normCp = extractAndNormalizeCounterparty(cleanDesc, {
+      channel: detectChannel(cleanDesc),
+      bankReference: refCell || null,
+    });
 
     rawRows.push({
       page_number: 1,
       date: normalizeFallbackIsoDate(rawDate) || rawDate,
       raw_date_text: rawDate || null,
-      description: descCell || 'Transaction',
-      clean_merchant: descCell || 'Transaction',
-      bank_reference: refCell || null,
+      description: cleanDesc,
+      clean_merchant: normCp.normalizedCounterparty || cleanDesc,
+      bank_reference: refCell || normCp.bankReference || null,
       flow_type: direction,
       amount: normalizeFallbackDecimalString(rawAmountText),
       raw_amount_text: rawAmountText || null,
@@ -2395,6 +2136,7 @@ function finalizeFallbackExtractionPayload({
       bank_reference: r.bank_reference ? String(r.bank_reference).trim().slice(0, 120) : null,
       extraction_confidence: '0.900',
       parse_errors: Array.isArray(r.parse_errors) ? [...r.parse_errors] : [],
+      _explicitDirection: Boolean(r._explicitDirection),
     };
   });
 
@@ -2425,6 +2167,31 @@ function finalizeFallbackExtractionPayload({
   });
 
   const finalMeta = { ...metadata };
+
+  // Infer/verify direction via exact running-balance delta in chronological order
+  let prevBalPaise = null;
+  if (finalMeta.opening_balance !== null && finalMeta.opening_balance !== undefined) {
+    const parsedOpen = parseDecimalToPaise(finalMeta.opening_balance);
+    if (parsedOpen.valid) {
+      prevBalPaise = parsedOpen.paise;
+    }
+  }
+
+  for (const row of orderedRows) {
+    const currBal = parseDecimalToPaise(row.balance_after_str);
+    const currAmt = parseDecimalToPaise(row.amount_str);
+    if (prevBalPaise !== null && currBal.valid && currAmt.valid && currAmt.paise > 0n) {
+      if (prevBalPaise + currAmt.paise === currBal.paise) {
+        row.direction = 'credit';
+      } else if (prevBalPaise - currAmt.paise === currBal.paise) {
+        row.direction = 'debit';
+      }
+    }
+    if (currBal.valid) {
+      prevBalPaise = currBal.paise;
+    }
+    delete row._explicitDirection;
+  }
 
   // Derive opening_balance ONLY if not printed and row 0 has valid balance + amount + direction
   if (
@@ -2476,29 +2243,24 @@ async function extractStatementViaNodeFallback({
   fileBuffer,
   fileFormat,
   password = null,
-  bankName = null,
-  accountLast4 = null,
 }) {
   const rawContent = await extractRawContentFromBuffer(fileBuffer, fileFormat, password);
   if (rawContent.shortCircuit) {
     return rawContent.shortCircuit;
   }
 
-  const groqConfig = getGroqConfig();
-  if (groqConfig.hasApiKey) {
-    return parseExtractedContentWithGroq(rawContent, { bankName, accountLast4 });
-  }
-
-  // If GROQ_API_KEY is not configured, still allow deterministic tabular extraction
-  // for CSV / XLS / XLSX while requiring GROQ_API_KEY for unstructured PDFs.
   if (Array.isArray(rawContent.records)) {
     return parseTabularRecordsDeterministically(rawContent);
   }
 
+  if (Array.isArray(rawContent.pages)) {
+    return parsePdfPagesDeterministically(rawContent);
+  }
+
   throw new StatementExtractionServiceError(
-    'GROQ_API_KEY_MISSING',
-    'Local statement extraction microservice is unavailable and GROQ_API_KEY is not configured for Node.js PDF extraction.',
-    503
+    'UNSUPPORTED_FILE_TYPE',
+    `Unsupported statement format "${fileFormat}" for deterministic Node.js extraction.`,
+    400
   );
 }
 
