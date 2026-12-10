@@ -1551,12 +1551,15 @@ async function extractRawContentFromBuffer(fileBuffer, fileFormat, password = nu
 
 const GROQ_PREFERRED_STATEMENT_MODELS = [
   'llama-3.3-70b-versatile',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'qwen/qwen3-32b',
   'llama3-70b-8192',
-  'llama3-8b-8192',
-  'mixtral-8x7b-32768',
   'gemma2-9b-it',
+  'mixtral-8x7b-32768',
 ];
-const GROQ_EXCLUDED_MODEL_REGEX = /gpt-oss|deepseek-r1|whisper|guard|tts/i;
+const GROQ_EXCLUDED_MODEL_REGEX =
+  /orpheus|canopylabs|whisper|tts|guard|safeguard|playai|distil-whisper|deepseek-r1|gpt-oss|compound/i;
 const GROQ_MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
 const GROQ_STATEMENT_MAX_TOKENS = 8192;
 const GROQ_STATEMENT_TEMPERATURE = 0.1;
@@ -1945,11 +1948,16 @@ async function requestGroqStatementChunkJson({
         throw mapGroqFailureToServiceError(err);
       }
 
-      if (isGroqModelNotFoundError(err)) {
+      if (isGroqModelNotFoundError(err) || status === 404) {
         unavailableModels.add(attempt.model);
         if (cacheKey) {
           groqModelsCache.delete(cacheKey);
         }
+      } else if (status === 429) {
+        unavailableModels.add(attempt.model);
+      } else if (status === 400 && !isGroqJsonValidationOrFormatError(err)) {
+        // Non-JSON 400 (e.g., terms acceptance required or unsupported model parameter)
+        unavailableModels.add(attempt.model);
       }
 
       const hasViableRemaining = attempts
@@ -1957,13 +1965,7 @@ async function requestGroqStatementChunkJson({
         .some((nextAttempt) => !unavailableModels.has(nextAttempt.model));
 
       if (status === 429) {
-        const hasAnotherModelRemaining = attempts
-          .slice(idx + 1)
-          .some(
-            (nextAttempt) =>
-              nextAttempt.model !== attempt.model && !unavailableModels.has(nextAttempt.model)
-          );
-        if (hasAnotherModelRemaining) {
+        if (hasViableRemaining) {
           console.warn(
             `⚠️ [STS FINTECH STATEMENTS] Groq model (${attempt.model}) hit rate limit (429); switching to next active model.`
           );
