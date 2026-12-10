@@ -13,7 +13,6 @@ const authRoutes = require('./routes/auth.routes');
 const splitsRoutes = require('./routes/splits.routes');
 const aiRoutes = require('./routes/ai.routes');
 const aiMicroserviceRoutes = require('./routes/aiMicroservice.routes');
-<<<<<<< HEAD
 const statementsRoutes = require('./routes/statements.routes');
 const { bankAccountsRouter } = require('./routes/statements.routes');
 const {
@@ -22,9 +21,7 @@ const {
 } = require('./services/statementStorage.service');
 const { getIstTodayString, getIstCurrentTimeString, formatCalendarDate } = require('./utils/istDate');
 const { LINKED_REFUNDS_CTE } = require('./utils/ledgerTotals');
-=======
 const whatsappRoutes = require('./routes/whatsapp.routes');
->>>>>>> adbbda3943cb80873973b4fc75f09cf06e97a2f3
 
 const isDatabaseConfigured = Boolean(process.env.DATABASE_URL);
 
@@ -277,7 +274,6 @@ app.use('/api/ai/microservice', aiMicroserviceRoutes);
 // Financial Intelligence & Analytics APIs
 app.use('/api/ai', aiRoutes);
 
-<<<<<<< HEAD
 // Bank Accounts & Encrypted Statement Upload APIs (Phase 2)
 app.use('/api/bank-accounts', bankAccountsRouter);
 app.use('/api/statements', statementsRoutes);
@@ -296,10 +292,9 @@ app.get(['/health', '/api/health'], (req, res) => {
     uptime: process.uptime(),
   });
 });
-=======
+
 // WhatsApp QR & Reminder APIs
 app.use('/api/whatsapp', whatsappRoutes);
->>>>>>> adbbda3943cb80873973b4fc75f09cf06e97a2f3
 
 /**
  * =========================================================================
