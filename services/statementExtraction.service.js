@@ -1549,10 +1549,114 @@ async function extractRawContentFromBuffer(fileBuffer, fileFormat, password = nu
   );
 }
 
-const GROQ_STATEMENT_PRIMARY_MODEL = 'llama-3.3-70b-versatile';
-const GROQ_STATEMENT_BACKUP_MODEL = 'llama-3.1-8b-instant';
+const GROQ_PREFERRED_STATEMENT_MODELS = [
+  'llama-3.3-70b-versatile',
+  'llama3-70b-8192',
+  'llama3-8b-8192',
+  'mixtral-8x7b-32768',
+  'gemma2-9b-it',
+];
+const GROQ_EXCLUDED_MODEL_REGEX = /gpt-oss|deepseek-r1|whisper|guard|tts/i;
+const GROQ_MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
 const GROQ_STATEMENT_MAX_TOKENS = 8192;
 const GROQ_STATEMENT_TEMPERATURE = 0.1;
+
+const groqModelsCache = new Map();
+
+function rankGroqStatementModels(rawModels, envOverrideModel = '') {
+  const seen = new Set();
+  const availableIds = [];
+
+  for (const item of Array.isArray(rawModels) ? rawModels : []) {
+    const id = typeof item === 'string' ? item.trim() : String(item?.id || '').trim();
+    if (!id) continue;
+    if (item && typeof item === 'object' && item.active === false) continue;
+    if (GROQ_EXCLUDED_MODEL_REGEX.test(id)) continue;
+    if (!seen.has(id)) {
+      seen.add(id);
+      availableIds.push(id);
+    }
+  }
+
+  const ordered = [];
+  const added = new Set();
+
+  const cleanOverride = String(envOverrideModel || '').trim();
+  if (cleanOverride && !GROQ_EXCLUDED_MODEL_REGEX.test(cleanOverride) && seen.has(cleanOverride)) {
+    ordered.push(cleanOverride);
+    added.add(cleanOverride);
+  }
+
+  for (const preferred of GROQ_PREFERRED_STATEMENT_MODELS) {
+    if (seen.has(preferred) && !added.has(preferred)) {
+      ordered.push(preferred);
+      added.add(preferred);
+    }
+  }
+
+  for (const id of availableIds) {
+    if (!added.has(id)) {
+      ordered.push(id);
+      added.add(id);
+    }
+  }
+
+  return ordered;
+}
+
+async function getAvailableGroqStatementModels({ baseUrl, apiKey }) {
+  const normalizedBase = String(baseUrl || '').replace(/\/+$/, '');
+  const cacheKey = sha256Hex(`${normalizedBase}:${apiKey}`);
+  const cached = groqModelsCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now() && cached.models.length > 0) {
+    return { models: cached.models, cacheKey };
+  }
+
+  const envStatementModel = (process.env.GROQ_STATEMENT_MODEL || '').trim();
+
+  try {
+    const res = await fetch(`${normalizedBase}/models`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (res.status === 401) {
+      const authErr = new Error('Groq API authentication failed while listing models.');
+      authErr.status = 401;
+      throw authErr;
+    }
+
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    const payload = await res.json();
+    const ranked = rankGroqStatementModels(payload?.data, envStatementModel);
+    if (ranked.length > 0) {
+      groqModelsCache.set(cacheKey, {
+        models: ranked,
+        expiresAt: Date.now() + GROQ_MODELS_CACHE_TTL_MS,
+      });
+      return { models: ranked, cacheKey };
+    }
+  } catch (err) {
+    if (Number(err?.status) === 401) {
+      throw mapGroqFailureToServiceError(err);
+    }
+    console.warn(
+      `⚠️ [STS FINTECH STATEMENTS] Unable to query Groq /v1/models (${err.message}); falling back to preferred non-reasoning model list.`
+    );
+  }
+
+  return {
+    models: [...GROQ_PREFERRED_STATEMENT_MODELS],
+    cacheKey,
+  };
+}
 
 function splitLargeTextBlockByLines(blockText, maxChars) {
   const trimmed = String(blockText || '').trim();
@@ -1783,20 +1887,35 @@ function mapGroqFailureToServiceError(err) {
   );
 }
 
-async function requestGroqStatementChunkJson({ groqClient, primaryModel, systemPrompt, userPrompt }) {
-  const attempts = [{ model: primaryModel, useJsonFormat: true }];
+async function requestGroqStatementChunkJson({
+  groqClient,
+  candidateModels,
+  cacheKey,
+  systemPrompt,
+  userPrompt,
+}) {
+  const models =
+    Array.isArray(candidateModels) && candidateModels.length > 0
+      ? candidateModels
+      : [...GROQ_PREFERRED_STATEMENT_MODELS];
 
-  if (primaryModel !== GROQ_STATEMENT_BACKUP_MODEL) {
-    attempts.push({ model: GROQ_STATEMENT_BACKUP_MODEL, useJsonFormat: true });
+  const attempts = [];
+  for (const model of models) {
+    attempts.push({ model, useJsonFormat: true });
   }
-  attempts.push({ model: primaryModel, useJsonFormat: false });
-  if (primaryModel !== GROQ_STATEMENT_BACKUP_MODEL) {
-    attempts.push({ model: GROQ_STATEMENT_BACKUP_MODEL, useJsonFormat: false });
+  for (const model of models) {
+    attempts.push({ model, useJsonFormat: false });
   }
 
+  const unavailableModels = new Set();
   let lastError = null;
+
   for (let idx = 0; idx < attempts.length; idx++) {
     const attempt = attempts[idx];
+    if (unavailableModels.has(attempt.model)) {
+      continue;
+    }
+
     const reqParams = {
       model: attempt.model,
       messages: [
@@ -1826,14 +1945,27 @@ async function requestGroqStatementChunkJson({ groqClient, primaryModel, systemP
         throw mapGroqFailureToServiceError(err);
       }
 
-      const hasAnotherModelRemaining = attempts
+      if (isGroqModelNotFoundError(err)) {
+        unavailableModels.add(attempt.model);
+        if (cacheKey) {
+          groqModelsCache.delete(cacheKey);
+        }
+      }
+
+      const hasViableRemaining = attempts
         .slice(idx + 1)
-        .some((nextAttempt) => nextAttempt.model !== attempt.model);
+        .some((nextAttempt) => !unavailableModels.has(nextAttempt.model));
 
       if (status === 429) {
+        const hasAnotherModelRemaining = attempts
+          .slice(idx + 1)
+          .some(
+            (nextAttempt) =>
+              nextAttempt.model !== attempt.model && !unavailableModels.has(nextAttempt.model)
+          );
         if (hasAnotherModelRemaining) {
           console.warn(
-            `⚠️ [STS FINTECH STATEMENTS] Groq model (${attempt.model}) hit rate limit (429); switching to backup model.`
+            `⚠️ [STS FINTECH STATEMENTS] Groq model (${attempt.model}) hit rate limit (429); switching to next active model.`
           );
           continue;
         }
@@ -1841,11 +1973,13 @@ async function requestGroqStatementChunkJson({ groqClient, primaryModel, systemP
       }
 
       const recoverable =
+        status === 400 ||
+        status === 404 ||
         isGroqJsonValidationOrFormatError(err) ||
         isGroqModelNotFoundError(err) ||
         /valid JSON object|Model response was empty/i.test(String(err?.message || ''));
 
-      if (recoverable && idx < attempts.length - 1) {
+      if (recoverable && hasViableRemaining) {
         console.warn(
           `⚠️ [STS FINTECH STATEMENTS] Groq chunk attempt (${attempt.model}, json_object=${attempt.useJsonFormat}) failed (${err.message}); trying next fallback attempt.`
         );
@@ -1884,14 +2018,11 @@ async function parseExtractedContentWithGroq(rawContent, { bankName = null, acco
     maxRetries: 0,
   });
 
-  // Never use reasoning models (e.g. openai/gpt-oss-20b) for statement JSON extraction,
-  // because they consume max_tokens in message.reasoning and return an empty message.content.
-  const envStatementModel = (process.env.GROQ_STATEMENT_MODEL || '').trim();
-  const isReasoningModel = /gpt-oss|deepseek-r1|qwq/i.test(envStatementModel);
-  const primaryModel =
-    envStatementModel && !isReasoningModel
-      ? envStatementModel
-      : GROQ_STATEMENT_PRIMARY_MODEL;
+  // Dynamically select an active non-reasoning chat model from Groq /v1/models (cached 10m)
+  const { models: candidateModels, cacheKey } = await getAvailableGroqStatementModels({
+    baseUrl: groqConfig.baseUrl,
+    apiKey: groqConfig.apiKey,
+  });
   const chunks = buildChunksForGroq(rawContent);
   const systemPrompt = [
     'You are a high-precision financial bank statement parser for an Indian accounting system.',
@@ -1960,7 +2091,8 @@ async function parseExtractedContentWithGroq(rawContent, { bankName = null, acco
 
     const parsedJson = await requestGroqStatementChunkJson({
       groqClient,
-      primaryModel,
+      candidateModels,
+      cacheKey,
       systemPrompt,
       userPrompt,
     });
