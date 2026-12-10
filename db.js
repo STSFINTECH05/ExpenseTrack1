@@ -117,10 +117,22 @@ const initDatabase = async (client = pool) => {
           amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
           schedule VARCHAR(100) DEFAULT 'One-time',
           type VARCHAR(50) NOT NULL DEFAULT 'additional_expense',
+          flow_type VARCHAR(30) NOT NULL DEFAULT 'expense',
+          flow_nature VARCHAR(20) NOT NULL DEFAULT 'additional',
+          source_type VARCHAR(30) NOT NULL DEFAULT 'manual',
+          source_statement_id UUID NULL,
+          source_extracted_row_id UUID NULL,
+          bank_account_id UUID NULL,
+          import_job_id UUID NULL,
+          refund_of_segregation_id INTEGER NULL REFERENCES segregation(id) ON DELETE SET NULL,
+          is_user_edited BOOLEAN NOT NULL DEFAULT FALSE,
           user_id INTEGER REFERENCES users(id) ON DELETE RESTRICT,
-          created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+          user_email VARCHAR(255),
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
 
+        ALTER TABLE segregation ADD COLUMN IF NOT EXISTS name VARCHAR(255);
         ALTER TABLE segregation ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '';
         ALTER TABLE segregation ADD COLUMN IF NOT EXISTS date DATE DEFAULT CURRENT_DATE;
         ALTER TABLE segregation ADD COLUMN IF NOT EXISTS time VARCHAR(50);
@@ -130,10 +142,225 @@ const initDatabase = async (client = pool) => {
         ALTER TABLE segregation ADD COLUMN IF NOT EXISTS amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00;
         ALTER TABLE segregation ADD COLUMN IF NOT EXISTS schedule VARCHAR(100) DEFAULT 'One-time';
         ALTER TABLE segregation ADD COLUMN IF NOT EXISTS type VARCHAR(50) DEFAULT 'additional_expense';
+        ALTER TABLE segregation ADD COLUMN IF NOT EXISTS flow_type VARCHAR(30) NOT NULL DEFAULT 'expense';
+        ALTER TABLE segregation ADD COLUMN IF NOT EXISTS flow_nature VARCHAR(20) NOT NULL DEFAULT 'additional';
+        ALTER TABLE segregation ADD COLUMN IF NOT EXISTS source_type VARCHAR(30) NOT NULL DEFAULT 'manual';
+        ALTER TABLE segregation ADD COLUMN IF NOT EXISTS source_statement_id UUID NULL;
+        ALTER TABLE segregation ADD COLUMN IF NOT EXISTS source_extracted_row_id UUID NULL;
+        ALTER TABLE segregation ADD COLUMN IF NOT EXISTS bank_account_id UUID NULL;
+        ALTER TABLE segregation ADD COLUMN IF NOT EXISTS import_job_id UUID NULL;
+        ALTER TABLE segregation ADD COLUMN IF NOT EXISTS refund_of_segregation_id INTEGER NULL REFERENCES segregation(id) ON DELETE SET NULL;
+        ALTER TABLE segregation ADD COLUMN IF NOT EXISTS is_user_edited BOOLEAN NOT NULL DEFAULT FALSE;
         ALTER TABLE segregation ADD COLUMN IF NOT EXISTS user_id INTEGER;
         ALTER TABLE segregation ADD COLUMN IF NOT EXISTS user_email VARCHAR(255);
+        ALTER TABLE segregation ADD COLUMN IF NOT EXISTS created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
+        ALTER TABLE segregation ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP;
+      `,
+    },
+    {
+      name: 'segregation user_id type alignment',
+      sql: `
+        DO $$
+        BEGIN
+          IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'segregation'
+              AND column_name = 'user_id' AND data_type <> 'integer'
+          ) THEN
+            ALTER TABLE segregation
+              ALTER COLUMN user_id TYPE INTEGER USING (
+                CASE
+                  WHEN TRIM(user_id::text) ~ '^[0-9]+$' THEN TRIM(user_id::text)::integer
+                  ELSE NULL
+                END
+              );
+          END IF;
+        END $$;
+      `,
+    },
+    {
+      name: 'segregation generated columns',
+      sql: `
+        DO $$
+        BEGIN
+          IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'segregation' AND column_name = 'statement_month'
+          ) THEN
+            ALTER TABLE segregation
+              ADD COLUMN statement_month CHAR(7) GENERATED ALWAYS AS (
+                CASE
+                  WHEN date IS NOT NULL
+                  THEN LPAD(EXTRACT(YEAR FROM date)::int::text, 4, '0') || '-' || LPAD(EXTRACT(MONTH FROM date)::int::text, 2, '0')
+                  ELSE NULL
+                END
+              ) STORED;
+          END IF;
+
+          IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'segregation' AND column_name = 'excluded_from_totals'
+          ) THEN
+            ALTER TABLE segregation
+              ADD COLUMN excluded_from_totals BOOLEAN GENERATED ALWAYS AS (
+                flow_type IN ('self_transfer', 'refund', 'investment', 'cc_bill_payment')
+              ) STORED;
+          END IF;
+        END $$;
+      `,
+    },
+    {
+      name: 'segregation flow backfill, sync trigger, and indexes',
+      sql: `
+        UPDATE segregation
+        SET
+          flow_type = CASE type
+            WHEN 'fixed_income' THEN 'income'
+            WHEN 'additional_income' THEN 'income'
+            WHEN 'fixed_expense' THEN 'expense'
+            WHEN 'additional_expense' THEN 'expense'
+            WHEN 'bill' THEN 'bill'
+            WHEN 'self_transfer' THEN 'self_transfer'
+            WHEN 'refund' THEN 'refund'
+            WHEN 'investment' THEN 'investment'
+            WHEN 'cc_bill_payment' THEN 'cc_bill_payment'
+            ELSE COALESCE(NULLIF(flow_type, ''), 'expense')
+          END,
+          flow_nature = CASE type
+            WHEN 'fixed_income' THEN 'fixed'
+            WHEN 'fixed_expense' THEN 'fixed'
+            WHEN 'bill' THEN 'fixed'
+            WHEN 'self_transfer' THEN 'neutral'
+            WHEN 'refund' THEN 'neutral'
+            WHEN 'investment' THEN 'neutral'
+            WHEN 'cc_bill_payment' THEN 'neutral'
+            ELSE 'additional'
+          END
+        WHERE flow_type IS DISTINCT FROM (
+          CASE type
+            WHEN 'fixed_income' THEN 'income'
+            WHEN 'additional_income' THEN 'income'
+            WHEN 'fixed_expense' THEN 'expense'
+            WHEN 'additional_expense' THEN 'expense'
+            WHEN 'bill' THEN 'bill'
+            WHEN 'self_transfer' THEN 'self_transfer'
+            WHEN 'refund' THEN 'refund'
+            WHEN 'investment' THEN 'investment'
+            WHEN 'cc_bill_payment' THEN 'cc_bill_payment'
+            ELSE COALESCE(NULLIF(flow_type, ''), 'expense')
+          END
+        )
+        OR flow_nature IS DISTINCT FROM (
+          CASE type
+            WHEN 'fixed_income' THEN 'fixed'
+            WHEN 'fixed_expense' THEN 'fixed'
+            WHEN 'bill' THEN 'fixed'
+            WHEN 'self_transfer' THEN 'neutral'
+            WHEN 'refund' THEN 'neutral'
+            WHEN 'investment' THEN 'neutral'
+            WHEN 'cc_bill_payment' THEN 'neutral'
+            ELSE 'additional'
+          END
+        );
+
+        CREATE OR REPLACE FUNCTION fn_segregation_sync_flow()
+        RETURNS TRIGGER AS $$
+        BEGIN
+          IF TG_OP = 'INSERT' THEN
+            IF NEW.type IN ('self_transfer', 'refund', 'investment', 'cc_bill_payment') THEN
+              NEW.flow_type := NEW.type;
+              NEW.flow_nature := 'neutral';
+            ELSIF NEW.flow_type IN ('self_transfer', 'refund', 'investment', 'cc_bill_payment') THEN
+              NEW.type := NEW.flow_type;
+              NEW.flow_nature := 'neutral';
+            ELSE
+              IF NEW.type = 'fixed_income' THEN
+                NEW.flow_type := 'income';
+                NEW.flow_nature := 'fixed';
+              ELSIF NEW.type = 'additional_income' THEN
+                NEW.flow_type := 'income';
+                NEW.flow_nature := 'additional';
+              ELSIF NEW.type = 'fixed_expense' THEN
+                NEW.flow_type := 'expense';
+                NEW.flow_nature := 'fixed';
+              ELSIF NEW.type = 'additional_expense' THEN
+                NEW.flow_type := 'expense';
+                NEW.flow_nature := 'additional';
+              ELSIF NEW.type = 'bill' THEN
+                NEW.flow_type := 'bill';
+                IF NEW.flow_nature = 'neutral' OR NEW.flow_nature IS NULL THEN
+                  NEW.flow_nature := 'fixed';
+                END IF;
+              END IF;
+            END IF;
+            NEW.updated_at := CURRENT_TIMESTAMP;
+            RETURN NEW;
+          END IF;
+
+          IF NEW.flow_type IS DISTINCT FROM OLD.flow_type THEN
+            IF NEW.flow_type IN ('self_transfer', 'refund', 'investment', 'cc_bill_payment') THEN
+              NEW.type := NEW.flow_type;
+              NEW.flow_nature := 'neutral';
+            ELSIF NEW.flow_type = 'bill' THEN
+              NEW.type := 'bill';
+              IF NEW.flow_nature = 'neutral' THEN
+                NEW.flow_nature := 'fixed';
+              END IF;
+            ELSIF NEW.flow_type = 'income' THEN
+              IF NEW.flow_nature = 'neutral' THEN
+                NEW.flow_nature := 'additional';
+              END IF;
+              NEW.type := CASE WHEN NEW.flow_nature = 'fixed' THEN 'fixed_income' ELSE 'additional_income' END;
+            ELSIF NEW.flow_type = 'expense' THEN
+              IF NEW.flow_nature = 'neutral' THEN
+                NEW.flow_nature := 'additional';
+              END IF;
+              NEW.type := CASE WHEN NEW.flow_nature = 'fixed' THEN 'fixed_expense' ELSE 'additional_expense' END;
+            END IF;
+          ELSIF NEW.type IS DISTINCT FROM OLD.type THEN
+            IF NEW.type IN ('self_transfer', 'refund', 'investment', 'cc_bill_payment') THEN
+              NEW.flow_type := NEW.type;
+              NEW.flow_nature := 'neutral';
+            ELSIF NEW.type = 'fixed_income' THEN
+              NEW.flow_type := 'income';
+              NEW.flow_nature := 'fixed';
+            ELSIF NEW.type = 'additional_income' THEN
+              NEW.flow_type := 'income';
+              NEW.flow_nature := 'additional';
+            ELSIF NEW.type = 'fixed_expense' THEN
+              NEW.flow_type := 'expense';
+              NEW.flow_nature := 'fixed';
+            ELSIF NEW.type = 'additional_expense' THEN
+              NEW.flow_type := 'expense';
+              NEW.flow_nature := 'additional';
+            ELSIF NEW.type = 'bill' THEN
+              NEW.flow_type := 'bill';
+              NEW.flow_nature := 'fixed';
+            END IF;
+          ELSIF NEW.flow_nature IS DISTINCT FROM OLD.flow_nature THEN
+            IF NEW.flow_type = 'income' AND NEW.flow_nature IN ('fixed', 'additional') THEN
+              NEW.type := CASE WHEN NEW.flow_nature = 'fixed' THEN 'fixed_income' ELSE 'additional_income' END;
+            ELSIF NEW.flow_type = 'expense' AND NEW.flow_nature IN ('fixed', 'additional') THEN
+              NEW.type := CASE WHEN NEW.flow_nature = 'fixed' THEN 'fixed_expense' ELSE 'additional_expense' END;
+            END IF;
+          END IF;
+
+          NEW.updated_at := CURRENT_TIMESTAMP;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+
+        DROP TRIGGER IF EXISTS trg_segregation_sync_flow ON segregation;
+        CREATE TRIGGER trg_segregation_sync_flow
+          BEFORE INSERT OR UPDATE ON segregation
+          FOR EACH ROW
+          EXECUTE FUNCTION fn_segregation_sync_flow();
+
         CREATE INDEX IF NOT EXISTS idx_segregation_user_id ON segregation(user_id);
         CREATE INDEX IF NOT EXISTS idx_segregation_user_email ON segregation(user_email);
+        CREATE INDEX IF NOT EXISTS idx_segregation_user_type ON segregation(user_id, type);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_segregation_id_user_unique ON segregation(id, user_id);
+        CREATE INDEX IF NOT EXISTS idx_segregation_refund_of ON segregation(refund_of_segregation_id) WHERE refund_of_segregation_id IS NOT NULL;
       `,
     },
     {
@@ -200,15 +427,57 @@ const initDatabase = async (client = pool) => {
           associated_wallet VARCHAR(100) DEFAULT 'Primary Wallet',
           wallet_id VARCHAR(100),
           amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+          flow_type VARCHAR(30) DEFAULT 'expense',
+          flow_nature VARCHAR(20) DEFAULT 'additional',
+          excluded_from_totals BOOLEAN DEFAULT FALSE,
+          source_type VARCHAR(30) DEFAULT 'manual',
+          is_user_edited BOOLEAN DEFAULT FALSE,
           user_id INTEGER REFERENCES users(id) ON DELETE RESTRICT,
-          created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+          user_email VARCHAR(255),
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         );
 
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS type VARCHAR(50) DEFAULT 'additional_expense';
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS name VARCHAR(255);
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '';
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS date DATE DEFAULT CURRENT_DATE;
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS time VARCHAR(50);
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS schedule VARCHAR(100) DEFAULT 'One-time';
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS category VARCHAR(100) DEFAULT 'General';
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS associated_wallet VARCHAR(100) DEFAULT 'Primary Wallet';
         ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS wallet_id VARCHAR(100);
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00;
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS flow_type VARCHAR(30) DEFAULT 'expense';
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS flow_nature VARCHAR(20) DEFAULT 'additional';
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS excluded_from_totals BOOLEAN DEFAULT FALSE;
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS source_type VARCHAR(30) DEFAULT 'manual';
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS is_user_edited BOOLEAN DEFAULT FALSE;
         ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS user_id INTEGER;
         ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS user_email VARCHAR(255);
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
+        ALTER TABLE finance_records ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;
+
+        DO $$
+        BEGIN
+          IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'finance_records'
+              AND column_name = 'user_id' AND data_type <> 'integer'
+          ) THEN
+            ALTER TABLE finance_records
+              ALTER COLUMN user_id TYPE INTEGER USING (
+                CASE
+                  WHEN TRIM(user_id::text) ~ '^[0-9]+$' THEN TRIM(user_id::text)::integer
+                  ELSE NULL
+                END
+              );
+          END IF;
+        END $$;
+
         CREATE INDEX IF NOT EXISTS idx_finance_records_user_id ON finance_records(user_id);
         CREATE INDEX IF NOT EXISTS idx_finance_records_user_email ON finance_records(user_email);
+        CREATE INDEX IF NOT EXISTS idx_finance_records_user_type ON finance_records(user_id, type);
       `,
     },
     {

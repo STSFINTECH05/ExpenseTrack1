@@ -424,9 +424,28 @@ function normalizeCashWithdrawalInput({ type, flow_type: flowType, category }) {
   }
 
   return {
-    normalizedType: type,
+    normalizedType: rawType || type,
     normalizedCategory: rawCategory || 'General',
   };
+}
+
+function deriveSegregationFlow(recordType) {
+  if (NEUTRAL_FLOW_TYPES.includes(recordType)) {
+    return { flowType: recordType, flowNature: 'neutral' };
+  }
+  switch (recordType) {
+    case 'fixed_income':
+      return { flowType: 'income', flowNature: 'fixed' };
+    case 'additional_income':
+      return { flowType: 'income', flowNature: 'additional' };
+    case 'fixed_expense':
+      return { flowType: 'expense', flowNature: 'fixed' };
+    case 'bill':
+      return { flowType: 'bill', flowNature: 'fixed' };
+    case 'additional_expense':
+    default:
+      return { flowType: 'expense', flowNature: 'additional' };
+  }
 }
 
 /**
@@ -436,7 +455,8 @@ function normalizeCashWithdrawalInput({ type, flow_type: flowType, category }) {
 app.get(['/api/segregation', '/api/finance-records'], authenticate, async (req, res) => {
   try {
     const userId = req.user.id;
-    const { type } = req.query;
+    const rawType = Array.isArray(req.query?.type) ? req.query.type[0] : req.query?.type;
+    const type = typeof rawType === 'string' && rawType.trim() !== '' ? rawType.trim() : null;
 
     const selectSegregation = type
       ? `SELECT s.id, s.type, s.flow_type, s.flow_nature, s.excluded_from_totals, s.source_type,
@@ -490,7 +510,7 @@ app.get(['/api/segregation', '/api/finance-records'], authenticate, async (req, 
       company: COMPANY_NAME,
     });
   } catch (err) {
-    console.error('Unhandled segregation fetch error:', err.message);
+    console.error('[GET /api/segregation] Unhandled segregation fetch error:', err.message, err.stack);
     return res.status(500).json({
       success: false,
       message: 'Failed to retrieve finance records',
@@ -518,7 +538,7 @@ app.post(['/api/segregation', '/api/finance-records'], authenticate, async (req,
       associated_wallet = 'Primary Wallet',
       amount = 0,
       source_type,
-    } = req.body;
+    } = req.body || {};
 
     const { normalizedType, normalizedCategory } = normalizeCashWithdrawalInput({
       type,
@@ -551,28 +571,35 @@ app.post(['/api/segregation', '/api/finance-records'], authenticate, async (req,
 
     const cleanDate = date || getIstTodayString();
     const cleanTime = time || getIstCurrentTimeString();
+    const cleanDescription = typeof description === 'string' ? description.trim() : String(description ?? '').trim();
+    const cleanSchedule = typeof schedule === 'string' && schedule.trim() ? schedule.trim() : 'One-time';
+    const cleanWallet =
+      typeof associated_wallet === 'string' && associated_wallet.trim() ? associated_wallet.trim() : 'Primary Wallet';
     const cleanSourceType =
       typeof source_type === 'string' && ALLOWED_CLIENT_SOURCE_TYPES.includes(source_type.trim())
         ? source_type.trim()
         : 'manual';
+    const { flowType: cleanFlowType, flowNature: cleanFlowNature } = deriveSegregationFlow(normalizedType);
 
     const insertParams = [
       normalizedType,
+      cleanFlowType,
+      cleanFlowNature,
       name.trim(),
-      description.trim(),
+      cleanDescription,
       cleanDate,
       cleanTime,
-      schedule,
+      cleanSchedule,
       normalizedCategory,
-      associated_wallet,
+      cleanWallet,
       numericAmount,
       userId,
       cleanSourceType,
     ];
 
     const insertSegregationQuery = `
-      INSERT INTO segregation (type, name, description, date, time, schedule, category, associated_wallet, amount, user_id, source_type)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      INSERT INTO segregation (type, flow_type, flow_nature, name, description, date, time, schedule, category, associated_wallet, amount, user_id, source_type)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
       RETURNING id, type, flow_type, flow_nature, excluded_from_totals, source_type, is_user_edited, name, description, date, time, schedule, category, associated_wallet, amount, user_id, created_at;
     `;
     const result = await pool.query(insertSegregationQuery, insertParams);
@@ -593,7 +620,7 @@ app.post(['/api/segregation', '/api/finance-records'], authenticate, async (req,
       company: COMPANY_NAME,
     });
   } catch (error) {
-    console.error('Error creating segregation record:', error);
+    console.error('[POST /api/segregation] Error creating segregation record:', error.message, error.stack);
     return res.status(500).json({
       success: false,
       message: 'Internal server error while creating finance record',
@@ -630,7 +657,7 @@ app.put(['/api/segregation/:id', '/api/finance-records/:id'], authenticate, asyn
       category = 'General',
       associated_wallet = 'Primary Wallet',
       amount = 0,
-    } = req.body;
+    } = req.body || {};
 
     if (!name || typeof name !== 'string' || name.trim().length === 0) {
       return res.status(400).json({
@@ -665,15 +692,19 @@ app.put(['/api/segregation/:id', '/api/finance-records/:id'], authenticate, asyn
 
     const cleanDate = date || getIstTodayString();
     const cleanTime = time || getIstCurrentTimeString();
+    const cleanDescription = typeof description === 'string' ? description.trim() : String(description ?? '').trim();
+    const cleanSchedule = typeof schedule === 'string' && schedule.trim() ? schedule.trim() : 'One-time';
+    const cleanWallet =
+      typeof associated_wallet === 'string' && associated_wallet.trim() ? associated_wallet.trim() : 'Primary Wallet';
 
     const updateParams = [
       name.trim(),
-      description.trim(),
+      cleanDescription,
       cleanDate,
       cleanTime,
-      schedule,
+      cleanSchedule,
       normalizedCategory,
-      associated_wallet,
+      cleanWallet,
       numericAmount,
       hasTypeUpdate ? normalizedType : null,
       recordId,
@@ -721,7 +752,7 @@ app.put(['/api/segregation/:id', '/api/finance-records/:id'], authenticate, asyn
       company: COMPANY_NAME,
     });
   } catch (error) {
-    console.error('Error updating segregation record:', error);
+    console.error('[PUT /api/segregation/:id] Error updating segregation record:', error.message, error.stack);
     return res.status(500).json({
       success: false,
       message: 'Internal server error while updating finance record',
@@ -763,7 +794,7 @@ app.delete(['/api/segregation/:id', '/api/finance-records/:id'], authenticate, a
       company: COMPANY_NAME,
     });
   } catch (error) {
-    console.error('Error deleting segregation record:', error);
+    console.error('[DELETE /api/segregation/:id] Error deleting segregation record:', error.message, error.stack);
     return res.status(500).json({
       success: false,
       message: 'Internal server error while deleting finance record',
