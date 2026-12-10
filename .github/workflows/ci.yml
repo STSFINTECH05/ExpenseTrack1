@@ -44,6 +44,13 @@ jobs:
       - name: Syntax check
         run: node --check server.js db.js
 
+      - name: Run database migrations
+        env:
+          DATABASE_URL: postgres://postgres:testpassword@localhost:5432/expensetrack_test
+        run: |
+          node -e "const pool = require('./db'); pool.initDatabase().then(() => pool.end());"
+          node scripts/migrate.js up --baseline
+
       - name: Start server and test health endpoint
         env:
           PORT: 5000
@@ -76,14 +83,45 @@ jobs:
             exit 1
           fi
 
-          # Test payments endpoint
-          echo "Testing GET /api/payments..."
-          PAYMENTS_STATUS=$(curl -s -o /tmp/payments_response.json -w "%{http_code}" http://localhost:5000/api/payments)
+          # Verify unauthenticated GET /api/payments is rejected with 401
+          echo "Testing unauthenticated GET /api/payments..."
+          UNAUTH_PAYMENTS_STATUS=$(curl -s -o /tmp/unauth_payments_response.json -w "%{http_code}" http://localhost:5000/api/payments)
+          cat /tmp/unauth_payments_response.json
+          echo ""
+
+          if [ "$UNAUTH_PAYMENTS_STATUS" -ne 401 ]; then
+            echo "Expected 401 for unauthenticated payments check, got $UNAUTH_PAYMENTS_STATUS"
+            kill $SERVER_PID
+            exit 1
+          fi
+
+          # Register a CI test user and obtain JWT Bearer token
+          echo "Registering CI test user..."
+          REGISTER_STATUS=$(curl -s -o /tmp/register_response.json -w "%{http_code}" \
+            -X POST http://localhost:5000/api/auth/register \
+            -H "Content-Type: application/json" \
+            -d '{"name":"CI Test User","email":"ci-smoke@example.com","password":"CiSmokeTestPassword123!"}')
+
+          if [ "$REGISTER_STATUS" -ne 201 ]; then
+            echo "Test user registration failed with status $REGISTER_STATUS"
+            cat /tmp/register_response.json
+            echo ""
+            kill $SERVER_PID
+            exit 1
+          fi
+
+          AUTH_TOKEN=$(node -e "const fs=require('fs'); const body=JSON.parse(fs.readFileSync('/tmp/register_response.json','utf8')); if (!body.token) process.exit(1); process.stdout.write(body.token);")
+
+          # Test authenticated GET /api/payments
+          echo "Testing authenticated GET /api/payments..."
+          PAYMENTS_STATUS=$(curl -s -o /tmp/payments_response.json -w "%{http_code}" \
+            -H "Authorization: Bearer $AUTH_TOKEN" \
+            http://localhost:5000/api/payments)
           cat /tmp/payments_response.json
           echo ""
 
           if [ "$PAYMENTS_STATUS" -ne 200 ]; then
-            echo "Payments check failed with status $PAYMENTS_STATUS"
+            echo "Authenticated payments check failed with status $PAYMENTS_STATUS"
             kill $SERVER_PID
             exit 1
           fi
