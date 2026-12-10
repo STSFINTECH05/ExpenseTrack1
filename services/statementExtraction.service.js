@@ -1548,8 +1548,34 @@ async function extractRawContentFromBuffer(fileBuffer, fileFormat, password = nu
   );
 }
 
+const GROQ_JSON_FALLBACK_MODEL = 'llama-3.3-70b-versatile';
+const GROQ_STATEMENT_MAX_TOKENS = 8192;
+
+function splitLargeTextBlockByLines(blockText, maxChars) {
+  if (blockText.length <= maxChars) return [blockText];
+  const lines = blockText.split(/\r?\n/);
+  const parts = [];
+  let buf = [];
+  let bufLen = 0;
+
+  for (const line of lines) {
+    if (buf.length > 0 && bufLen + line.length + 1 > maxChars) {
+      parts.push(buf.join('\n'));
+      buf = [line];
+      bufLen = line.length;
+    } else {
+      buf.push(line);
+      bufLen += line.length + 1;
+    }
+  }
+  if (buf.length > 0) {
+    parts.push(buf.join('\n'));
+  }
+  return parts;
+}
+
 function buildChunksForGroq(rawContent) {
-  const MAX_CHUNK_CHARS = 9500;
+  const MAX_CHUNK_CHARS = 6000;
 
   if (Array.isArray(rawContent.pages) && rawContent.pages.length > 0) {
     const headerContext = rawContent.pages[0].text
@@ -1557,33 +1583,38 @@ function buildChunksForGroq(rawContent) {
       .slice(0, 20)
       .join('\n');
     const chunks = [];
-    let currentPages = [];
+    let currentBlocks = [];
     let currentLen = 0;
 
-    for (const page of rawContent.pages) {
-      const block = `[Page ${page.pageNumber}]\n${page.text}`;
-      if (currentPages.length > 0 && currentLen + block.length > MAX_CHUNK_CHARS) {
-        chunks.push({
-          text:
-            chunks.length > 0
-              ? `STATEMENT HEADER CONTEXT (DO NOT DUPLICATE TRANSACTIONS FROM HERE):\n${headerContext}\n\nTRANSACTIONS TO EXTRACT:\n${currentPages.join('\n\n')}`
-              : currentPages.join('\n\n'),
-        });
-        currentPages = [block];
-        currentLen = block.length;
-      } else {
-        currentPages.push(block);
-        currentLen += block.length;
-      }
-    }
-    if (currentPages.length > 0) {
+    const flushChunk = () => {
+      if (currentBlocks.length === 0) return;
+      const body = currentBlocks.join('\n\n');
       chunks.push({
         text:
           chunks.length > 0
-            ? `STATEMENT HEADER CONTEXT (DO NOT DUPLICATE TRANSACTIONS FROM HERE):\n${headerContext}\n\nTRANSACTIONS TO EXTRACT:\n${currentPages.join('\n\n')}`
-            : currentPages.join('\n\n'),
+            ? `STATEMENT HEADER CONTEXT (DO NOT DUPLICATE TRANSACTIONS FROM HERE):\n${headerContext}\n\nTRANSACTIONS TO EXTRACT:\n${body}`
+            : body,
       });
+      currentBlocks = [];
+      currentLen = 0;
+    };
+
+    for (const page of rawContent.pages) {
+      const pageHeader = `[Page ${page.pageNumber}]`;
+      const pageSegments = splitLargeTextBlockByLines(
+        `${pageHeader}\n${page.text}`,
+        MAX_CHUNK_CHARS
+      );
+      for (const seg of pageSegments) {
+        const block = seg.startsWith('[Page ') ? seg : `${pageHeader}\n${seg}`;
+        if (currentBlocks.length > 0 && currentLen + block.length > MAX_CHUNK_CHARS) {
+          flushChunk();
+        }
+        currentBlocks.push(block);
+        currentLen += block.length;
+      }
     }
+    flushChunk();
     return chunks;
   }
 
@@ -1592,14 +1623,16 @@ function buildChunksForGroq(rawContent) {
     row.map((cell) => String(cell ?? '').replace(/\s+/g, ' ').trim()).join(' | ')
   );
   if (lines.length === 0) {
-    return [{ text: String(rawContent.rawText || '').slice(0, MAX_CHUNK_CHARS) }];
+    return splitLargeTextBlockByLines(String(rawContent.rawText || ''), MAX_CHUNK_CHARS).map(
+      (text) => ({ text })
+    );
   }
 
   const headerLines = lines.slice(0, Math.min(10, lines.length)).join('\n');
   const chunks = [];
   let batch = [];
   let batchLen = 0;
-  const MAX_ROWS_PER_CHUNK = 55;
+  const MAX_ROWS_PER_CHUNK = 35;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -1631,22 +1664,175 @@ function buildChunksForGroq(rawContent) {
   return chunks;
 }
 
-function extractJsonObjectFromText(rawText) {
-  const trimmed = String(rawText || '').trim();
-  if (!trimmed) return null;
+function cleanAndRepairJsonText(rawText) {
+  let text = String(rawText || '').trim();
+  if (!text) return '';
 
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
-  const candidate = fenced ? fenced[1].trim() : trimmed;
-  try {
-    return JSON.parse(candidate);
-  } catch {
-    const firstBrace = candidate.indexOf('{');
-    const lastBrace = candidate.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      return JSON.parse(candidate.slice(firstBrace, lastBrace + 1));
-    }
-    throw new Error('Model response did not contain a valid JSON object.');
+  // Strip reasoning blocks emitted by reasoning models (e.g. <think>...</think>)
+  text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+
+  // Strip markdown code fences (```json ... ``` or ``` ... ```)
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  if (fenced) {
+    text = fenced[1].trim();
+  } else {
+    text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
   }
+
+  // Isolate outermost JSON object if surrounded by prose
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    text = text.slice(firstBrace, lastBrace + 1);
+  }
+
+  // Remove trailing commas before closing brackets/braces
+  text = text.replace(/,\s*([}\]])/g, '$1');
+  return text;
+}
+
+function extractJsonObjectFromText(rawText) {
+  const cleaned = cleanAndRepairJsonText(rawText);
+  if (!cleaned) {
+    throw new Error('Model response was empty.');
+  }
+
+  try {
+    return JSON.parse(cleaned);
+  } catch (firstErr) {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      const sliced = cleaned
+        .slice(firstBrace, lastBrace + 1)
+        .replace(/,\s*([}\]])/g, '$1');
+      try {
+        return JSON.parse(sliced);
+      } catch {
+        // fall through
+      }
+    }
+    throw new Error(`Model response did not contain a valid JSON object (${firstErr.message}).`);
+  }
+}
+
+function isGroqJsonValidationOrFormatError(err) {
+  const status = Number(err?.status || err?.statusCode || 0);
+  const code = String(err?.code || err?.error?.code || '').toLowerCase();
+  const msg = String(err?.message || err?.error?.message || '').toLowerCase();
+  if (
+    code === 'json_validate_failed' ||
+    msg.includes('failed to validate json') ||
+    msg.includes('failed_generation') ||
+    msg.includes('response_format') ||
+    msg.includes('json_object')
+  ) {
+    return true;
+  }
+  return status === 400 && msg.includes('json');
+}
+
+function isGroqModelNotFoundError(err) {
+  const status = Number(err?.status || err?.statusCode || 0);
+  const code = String(err?.code || err?.error?.code || '').toLowerCase();
+  const msg = String(err?.message || err?.error?.message || '').toLowerCase();
+  return status === 404 || code === 'model_not_found' || msg.includes('does not exist');
+}
+
+function mapGroqFailureToServiceError(err) {
+  const status = err?.status || err?.statusCode;
+  if (status === 401) {
+    return new StatementExtractionServiceError(
+      'INVALID_GROQ_API_KEY',
+      'Groq API authentication failed during fallback statement extraction.',
+      502
+    );
+  }
+  if (status === 429) {
+    return new StatementExtractionServiceError(
+      'AI_RATE_LIMIT_REACHED',
+      'Groq AI rate limit reached during statement extraction. Please retry shortly.',
+      429
+    );
+  }
+  if (err?.name === 'AbortError' || err?.code === 'ETIMEDOUT' || /timeout/i.test(String(err?.message || ''))) {
+    return new StatementExtractionServiceError(
+      'GROQ_TIMEOUT',
+      'Groq AI statement extraction timed out. Please retry.',
+      504
+    );
+  }
+  return new StatementExtractionServiceError(
+    'GROQ_EXTRACTION_FAILED',
+    `Groq AI fallback statement extraction failed: ${err?.message || 'Unknown error'}`,
+    502
+  );
+}
+
+async function requestGroqStatementChunkJson({ groqClient, primaryModel, systemPrompt, userPrompt }) {
+  const attempts = [
+    { model: primaryModel, useJsonFormat: true },
+  ];
+
+  if (primaryModel !== GROQ_JSON_FALLBACK_MODEL) {
+    attempts.push({ model: GROQ_JSON_FALLBACK_MODEL, useJsonFormat: true });
+    attempts.push({ model: GROQ_JSON_FALLBACK_MODEL, useJsonFormat: false });
+  }
+  attempts.push({ model: primaryModel, useJsonFormat: false });
+
+  let lastError = null;
+  for (let idx = 0; idx < attempts.length; idx++) {
+    const attempt = attempts[idx];
+    const reqParams = {
+      model: attempt.model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      temperature: 0,
+      max_tokens: GROQ_STATEMENT_MAX_TOKENS,
+      ...(attempt.useJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+    };
+
+    try {
+      const completion = await groqClient.chat.completions.create(reqParams);
+      const contentStr = completion?.choices?.[0]?.message?.content || '';
+      const parsedJson = extractJsonObjectFromText(contentStr);
+      if (parsedJson && typeof parsedJson === 'object') {
+        return parsedJson;
+      }
+      throw new Error('Parsed Groq response was not a JSON object.');
+    } catch (err) {
+      lastError = err;
+      const status = Number(err?.status || err?.statusCode || 0);
+      if (status === 401 || status === 429) {
+        throw mapGroqFailureToServiceError(err);
+      }
+
+      const recoverable =
+        isGroqJsonValidationOrFormatError(err) ||
+        isGroqModelNotFoundError(err) ||
+        /valid JSON object|Model response was empty/i.test(String(err?.message || ''));
+
+      if (recoverable && idx < attempts.length - 1) {
+        console.warn(
+          `⚠️ [STS FINTECH STATEMENTS] Groq chunk attempt (${attempt.model}, json_object=${attempt.useJsonFormat}) failed (${err.message}); trying next fallback attempt.`
+        );
+        continue;
+      }
+
+      if (/valid JSON object|Model response was empty/i.test(String(err?.message || ''))) {
+        throw new StatementExtractionServiceError(
+          'GROQ_INVALID_JSON',
+          `Groq AI returned unparseable statement JSON: ${err.message}`,
+          502
+        );
+      }
+      throw mapGroqFailureToServiceError(err);
+    }
+  }
+
+  throw mapGroqFailureToServiceError(lastError || new Error('Unknown Groq extraction error'));
 }
 
 async function parseExtractedContentWithGroq(rawContent, { bankName = null, accountLast4 = null } = {}) {
@@ -1667,11 +1853,11 @@ async function parseExtractedContentWithGroq(rawContent, { bankName = null, acco
     maxRetries: 0,
   });
 
+  const primaryModel = (process.env.GROQ_STATEMENT_MODEL || groqConfig.model || GROQ_JSON_FALLBACK_MODEL).trim();
   const chunks = buildChunksForGroq(rawContent);
   const systemPrompt = [
     'You are a high-precision financial bank statement parser for an Indian accounting system.',
-    'Extract statement metadata and every transaction row from the provided text into a single strict JSON object.',
-    'Return ONLY valid JSON with this exact structure:',
+    'Return ONLY a valid JSON object matching this exact JSON schema (no markdown fences, no commentary, no extra text):',
     '{',
     '  "bank_name": string | null,',
     '  "account_last4": string | null,',
@@ -1701,7 +1887,7 @@ async function parseExtractedContentWithGroq(rawContent, { bankName = null, acco
     '    }',
     '  ]',
     '}',
-    'CRITICAL RULES:',
+    'CRITICAL JSON RULES:',
     '1. Do NOT round numbers. Preserve exact decimal digits (e.g. "100.125" must stay "100.125"). Remove commas and currency symbols from numeric strings.',
     '2. Normalize dates to YYYY-MM-DD (Indian statements typically use DD/MM/YYYY or DD-MMM-YYYY).',
     '3. flow_type must be "credit" (deposit/Cr/income) or "debit" (withdrawal/Dr/expense).',
@@ -1724,6 +1910,7 @@ async function parseExtractedContentWithGroq(rawContent, { bankName = null, acco
 
   for (let i = 0; i < chunks.length; i++) {
     const userPrompt = [
+      'Return ONLY a valid JSON object matching the exact JSON schema from the system instructions.',
       `File format: ${rawContent.extractionMethod}`,
       bankName ? `Account bank hint: ${bankName}` : '',
       accountLast4 ? `Account last4 hint: ${accountLast4}` : '',
@@ -1733,74 +1920,12 @@ async function parseExtractedContentWithGroq(rawContent, { bankName = null, acco
       .filter(Boolean)
       .join('\n');
 
-    let completion;
-    try {
-      try {
-        completion = await groqClient.chat.completions.create({
-          model: groqConfig.model,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt },
-          ],
-          temperature: 0,
-          response_format: { type: 'json_object' },
-        });
-      } catch (rfErr) {
-        const msg = String(rfErr?.message || '');
-        if ((rfErr?.status === 400 || rfErr?.statusCode === 400) && /response_format|json_object/i.test(msg)) {
-          completion = await groqClient.chat.completions.create({
-            model: groqConfig.model,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: userPrompt },
-            ],
-            temperature: 0,
-          });
-        } else {
-          throw rfErr;
-        }
-      }
-    } catch (err) {
-      const status = err?.status || err?.statusCode;
-      if (status === 401) {
-        throw new StatementExtractionServiceError(
-          'INVALID_GROQ_API_KEY',
-          'Groq API authentication failed during fallback statement extraction.',
-          502
-        );
-      }
-      if (status === 429) {
-        throw new StatementExtractionServiceError(
-          'AI_RATE_LIMIT_REACHED',
-          'Groq AI rate limit reached during statement extraction. Please retry shortly.',
-          429
-        );
-      }
-      if (err?.name === 'AbortError' || err?.code === 'ETIMEDOUT' || /timeout/i.test(String(err?.message || ''))) {
-        throw new StatementExtractionServiceError(
-          'GROQ_TIMEOUT',
-          'Groq AI statement extraction timed out. Please retry.',
-          504
-        );
-      }
-      throw new StatementExtractionServiceError(
-        'GROQ_EXTRACTION_FAILED',
-        `Groq AI fallback statement extraction failed: ${err?.message || 'Unknown error'}`,
-        502
-      );
-    }
-
-    const contentStr = completion?.choices?.[0]?.message?.content || '';
-    let parsedJson;
-    try {
-      parsedJson = extractJsonObjectFromText(contentStr);
-    } catch (jsonErr) {
-      throw new StatementExtractionServiceError(
-        'GROQ_INVALID_JSON',
-        `Groq AI returned unparseable statement JSON: ${jsonErr.message}`,
-        502
-      );
-    }
+    const parsedJson = await requestGroqStatementChunkJson({
+      groqClient,
+      primaryModel,
+      systemPrompt,
+      userPrompt,
+    });
 
     const meta = parsedJson?.metadata && typeof parsedJson.metadata === 'object' ? parsedJson.metadata : {};
     const ps = normalizeFallbackIsoDate(meta.period_start);
@@ -1835,10 +1960,16 @@ async function parseExtractedContentWithGroq(rawContent, { bankName = null, acco
       detectedOrder = parsedJson.detected_order;
     }
 
-    if (Array.isArray(parsedJson?.rows)) {
-      for (const rawRow of parsedJson.rows) {
-        mergedRows.push(rawRow);
-      }
+    const chunkRows = Array.isArray(parsedJson?.rows)
+      ? parsedJson.rows
+      : Array.isArray(parsedJson?.transactions)
+      ? parsedJson.transactions
+      : Array.isArray(parsedJson?.data)
+      ? parsedJson.data
+      : [];
+
+    for (const rawRow of chunkRows) {
+      mergedRows.push(rawRow);
     }
   }
 
