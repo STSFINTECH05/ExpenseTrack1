@@ -167,11 +167,24 @@ const corsOptions = {
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
 
-// 2. Global API rate limiter configured AFTER CORS (skips preflight OPTIONS and generous threshold for SPA page loads)
+// 2. Global API rate limiter configured AFTER CORS (skips preflight OPTIONS, health/warmup, and statement review/posting routes which use user-scoped limits)
 const globalApiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 500,
-  skip: (req) => req.method === 'OPTIONS',
+  skip: (req) => {
+    if (req.method === 'OPTIONS') return true;
+    const reqPath = req.path || '';
+    const origUrl = req.originalUrl || '';
+    return (
+      reqPath === '/health' ||
+      reqPath === '/warmup' ||
+      reqPath === '/statements' ||
+      reqPath.startsWith('/statements/') ||
+      origUrl.startsWith('/api/health') ||
+      origUrl.startsWith('/api/warmup') ||
+      origUrl.startsWith('/api/statements')
+    );
+  },
   standardHeaders: true,
   legacyHeaders: false,
   message: {

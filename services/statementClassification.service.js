@@ -2306,6 +2306,122 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
 }
 
 /**
+ * Bulk confirm or skip unposted extracted rows for a statement in a single SQL UPDATE.
+ * Supports optional rowIds array to scope the bulk action to currently filtered rows.
+ */
+async function bulkUpdateExtractedRowsForUser(userId, statementId, { action, rowIds } = {}) {
+  const validStmtId = assertUuid(statementId, 'statement ID');
+  const normalizedAction = String(action || '').trim().toLowerCase();
+  if (normalizedAction !== 'confirm' && normalizedAction !== 'skip') {
+    throw new StatementClassificationError(
+      'INVALID_ACTION',
+      'Bulk action must be "confirm" or "skip".',
+      400
+    );
+  }
+
+  let scopedRowIds = null;
+  if (Array.isArray(rowIds)) {
+    if (rowIds.length === 0) {
+      const { getStatementPreviewForUser } = require('./statementExtraction.service');
+      const preview = await getStatementPreviewForUser(userId, validStmtId);
+      return { action: normalizedAction, updatedCount: 0, preview };
+    }
+    scopedRowIds = rowIds
+      .filter((id) => typeof id === 'string' && UUID_REGEX.test(id.trim()))
+      .map((id) => id.trim());
+    if (scopedRowIds.length === 0) {
+      throw new StatementClassificationError('INVALID_ROW_IDS', 'No valid row IDs provided.', 400);
+    }
+  }
+
+  const client = await pool.connect();
+  let updatedCount = 0;
+
+  try {
+    await client.query('BEGIN');
+
+    const stmtRes = await client.query(
+      `SELECT id
+       FROM statement_files
+       WHERE id = $1 AND user_id = $2;`,
+      [validStmtId, userId]
+    );
+    if (stmtRes.rows.length === 0) {
+      throw new StatementClassificationError('STATEMENT_NOT_FOUND', 'Statement not found.', 404);
+    }
+
+    const scopeClause = scopedRowIds ? ' AND id = ANY($3::uuid[])' : '';
+    const params = scopedRowIds ? [validStmtId, userId, scopedRowIds] : [validStmtId, userId];
+
+    if (normalizedAction === 'confirm') {
+      const updRes = await client.query(
+        `UPDATE extracted_rows
+         SET is_skipped = FALSE,
+             skipped_at = NULL,
+             is_included = CASE
+               WHEN duplicate_status = 'exact_statement_duplicate' THEN FALSE
+               ELSE TRUE
+             END,
+             needs_review = FALSE,
+             accuracy_status = CASE
+               WHEN txn_date IS NOT NULL
+                AND amount_paise IS NOT NULL
+                AND direction IN ('credit', 'debit')
+                 THEN 'passed'
+               ELSE accuracy_status
+             END,
+             is_user_edited = TRUE,
+             classification_reason = CASE
+               WHEN classification_reason IS NULL
+                 OR classification_reason = ''
+                 OR needs_review = TRUE
+                 OR is_skipped = TRUE
+                 THEN 'Confirmed by user during bulk review'
+               ELSE classification_reason
+             END,
+             updated_at = NOW()
+         WHERE statement_file_id = $1
+           AND user_id = $2
+           AND posted_segregation_id IS NULL${scopeClause};`,
+        params
+      );
+      updatedCount = updRes.rowCount || 0;
+    } else {
+      const updRes = await client.query(
+        `UPDATE extracted_rows
+         SET is_skipped = TRUE,
+             skipped_at = NOW(),
+             is_included = FALSE,
+             needs_review = TRUE,
+             updated_at = NOW()
+         WHERE statement_file_id = $1
+           AND user_id = $2
+           AND posted_segregation_id IS NULL${scopeClause};`,
+        params
+      );
+      updatedCount = updRes.rowCount || 0;
+    }
+
+    await refreshStatementClassificationSummary(client, userId, validStmtId);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  const { getStatementPreviewForUser } = require('./statementExtraction.service');
+  const preview = await getStatementPreviewForUser(userId, validStmtId);
+  return {
+    action: normalizedAction,
+    updatedCount,
+    preview,
+  };
+}
+
+/**
  * Confirms or rejects a detected / needs_confirmation recurring_series for the user.
  * Updates unposted, non-user-edited extracted_rows linked to this series.
  */
@@ -2859,6 +2975,7 @@ module.exports = {
   StatementClassificationError,
   classifyStatementForUser,
   updateExtractedRowClassificationForUser,
+  bulkUpdateExtractedRowsForUser,
   respondToRecurringSeriesForUser,
   getClassificationPreviewContext,
   toggleCreditCardStatementsUploadedForUser,

@@ -29,6 +29,7 @@ const {
   StatementClassificationError,
   classifyStatementForUser,
   updateExtractedRowClassificationForUser,
+  bulkUpdateExtractedRowsForUser,
   respondToRecurringSeriesForUser,
   toggleCreditCardStatementsUploadedForUser,
   listUserCategoryRules,
@@ -82,6 +83,22 @@ function createUploadRateLimiter(maxPerWindow = 40) {
   });
 }
 
+function createStatementActionRateLimiter(maxPerWindow = 300) {
+  return rateLimit({
+    windowMs: 60 * 1000,
+    max: maxPerWindow,
+    skip: (req) => req.method === 'OPTIONS',
+    keyGenerator: (req) => (req.user?.id ? `user:${req.user.id}` : ipKeyGenerator(req.ip || '127.0.0.1')),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      success: false,
+      error: 'STATEMENT_ACTION_RATE_LIMIT_EXCEEDED',
+      message: 'Too many statement review requests. Please wait a moment and try again.',
+    },
+  });
+}
+
 function createBankAccountsRouter() {
   const router = express.Router();
   router.use(authenticate);
@@ -114,12 +131,12 @@ function createBankAccountsRouter() {
   return router;
 }
 
-function createStatementsRouter({ uploadMaxPerWindow = 40, actionMaxPerWindow = 200 } = {}) {
+function createStatementsRouter({ uploadMaxPerWindow = 40, actionMaxPerWindow = 300 } = {}) {
   const router = express.Router();
   router.use(authenticate);
 
   const uploadLimiter = createUploadRateLimiter(uploadMaxPerWindow);
-  const actionLimiter = createUploadRateLimiter(actionMaxPerWindow);
+  const actionLimiter = createStatementActionRateLimiter(actionMaxPerWindow);
 
   const upload = multer({
     storage: multer.memoryStorage(),
@@ -281,6 +298,28 @@ function createStatementsRouter({ uploadMaxPerWindow = 40, actionMaxPerWindow = 
         classificationAvailable: true,
         message: 'Statement classified deterministically (review only; ledger not modified).',
         preview,
+      });
+    } catch (err) {
+      return handleRouteError(res, err);
+    }
+  });
+
+  // PATCH /api/statements/:id/rows/bulk-action (Bulk confirm / skip all or filtered rows in 1 request)
+  router.patch('/:id/rows/bulk-action', actionLimiter, async (req, res) => {
+    try {
+      const result = await bulkUpdateExtractedRowsForUser(
+        req.user.id,
+        req.params.id,
+        req.body || {}
+      );
+      return res.status(200).json({
+        success: true,
+        ledgerPosted: false,
+        message:
+          result.action === 'confirm'
+            ? `Confirmed ${result.updatedCount} extracted row(s) for review.`
+            : `Skipped ${result.updatedCount} extracted row(s).`,
+        ...result,
       });
     } catch (err) {
       return handleRouteError(res, err);

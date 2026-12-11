@@ -498,7 +498,7 @@ async function getPostingPreviewForUser(userId, statementId) {
       reconcStatus === 'mismatch' &&
       ledgerPostingEnabled &&
       isClassified &&
-      unresolvedReview.length === 0,
+      (rowsToPost.length > 0 || duplicatesToSkip.length > 0),
     blockingReasons,
     alreadyPostedCount: alreadyPosted.length,
     rowsToPostCount: rowsToPost.length,
@@ -588,15 +588,21 @@ async function postStatementToLedgerForUser(
       );
     }
     if (unresolvedReview.length > 0) {
-      throw new StatementPostingError(
-        'UNRESOLVED_REVIEW_ROWS',
-        `${unresolvedReview.length} review item(s) must be confirmed, edited, or skipped before posting.`,
-        409,
-        {
-          unresolvedReviewCount: unresolvedReview.length,
-          unresolvedRowIds: unresolvedReview.map((u) => u.row.id),
-        }
-      );
+      if (postedWithMismatch && (rowsToPost.length > 0 || duplicatesToSkip.length > 0)) {
+        // When explicitly posting a mismatch statement, allow confirmed rows to post
+        // and leave unconfirmed review rows unposted (partially_confirmed).
+        skippedReview.push(...unresolvedReview);
+      } else {
+        throw new StatementPostingError(
+          'UNRESOLVED_REVIEW_ROWS',
+          `${unresolvedReview.length} review item(s) must be confirmed, edited, or skipped before posting.`,
+          409,
+          {
+            unresolvedReviewCount: unresolvedReview.length,
+            unresolvedRowIds: unresolvedReview.map((u) => u.row.id),
+          }
+        );
+      }
     }
 
     // Safe idempotent second click or 100% overlapping duplicate statement
@@ -656,6 +662,7 @@ async function postStatementToLedgerForUser(
         importJobId: stmt.last_posted_import_job_id || null,
         statementId: validStmtId,
         postedWithMismatch,
+        posted_with_mismatch: postedWithMismatch,
         rowsPosted: 0,
         rowsSkippedDuplicate: duplicatesToSkip.length,
         rowsSkippedReview: skippedReview.length,
@@ -855,6 +862,7 @@ async function postStatementToLedgerForUser(
       statementId: validStmtId,
       status: nextStmtStatus,
       postedWithMismatch,
+      posted_with_mismatch: postedWithMismatch,
       rowsPosted: postedCount,
       rowsSkippedDuplicate: duplicatesToSkip.length,
       rowsSkippedReview: skippedReview.length,
