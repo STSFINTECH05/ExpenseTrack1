@@ -298,6 +298,10 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
         periodStart,
         periodEnd,
         outOfRangeRows: outOfRange.length,
+        outOfRangeTransactions: outOfRange.map((row) => ({
+          rowIndex: row.rowIndex,
+          txnDate: row.txnDate,
+        })),
       };
     } else {
       periodCheck = {

@@ -83,6 +83,10 @@ function createUploadRateLimiter(maxPerWindow = 40) {
   });
 }
 
+function isStatementAutoPostingEnabled() {
+  return String(process.env.ENABLE_STATEMENT_AUTO_POSTING || '').trim().toLowerCase() === 'true';
+}
+
 function createStatementActionRateLimiter(maxPerWindow = 300) {
   return rateLimit({
     windowMs: 60 * 1000,
@@ -292,12 +296,51 @@ function createStatementsRouter({ uploadMaxPerWindow = 40, actionMaxPerWindow = 
   router.post('/:id/classify', actionLimiter, async (req, res) => {
     try {
       const preview = await classifyStatementForUser(req.user.id, req.params.id);
+      const autoPostingEnabled = isStatementAutoPostingEnabled();
+      let autoPost = { enabled: autoPostingEnabled, posted: false, reason: null };
+      let responsePreview = preview;
+
+      if (autoPostingEnabled) {
+        const postingPreview = await getPostingPreviewForUser(req.user.id, req.params.id);
+        const safeToPostAutomatically =
+          postingPreview.canPost === true &&
+          postingPreview.reconciliationStatus === 'verified' &&
+          postingPreview.rowsToPostCount > 0 &&
+          postingPreview.unresolvedReviewCount === 0 &&
+          postingPreview.skippedReviewCount === 0 &&
+          (postingPreview.potentialManualDuplicates || []).length === 0;
+
+        if (safeToPostAutomatically) {
+          const posted = await postStatementToLedgerForUser(req.user.id, req.params.id);
+          autoPost = {
+            enabled: true,
+            posted: true,
+            rowsPosted: posted.rowsPosted,
+            message: `Automatically posted ${posted.rowsPosted} verified transaction(s) to your ledger.`,
+          };
+          responsePreview = await getStatementPreviewForUser(req.user.id, req.params.id);
+        } else {
+          autoPost.reason = postingPreview.reconciliationStatus !== 'verified'
+            ? 'Statement needs verified reconciliation; it remains in review.'
+            : postingPreview.unresolvedReviewCount > 0 || postingPreview.skippedReviewCount > 0
+            ? 'One or more rows need user review; the statement remains in review.'
+            : (postingPreview.potentialManualDuplicates || []).length > 0
+            ? 'Possible matches to manual ledger entries need review; the statement remains in review.'
+            : !postingPreview.ledgerPostingEnabled
+            ? 'Ledger posting is disabled; the statement remains in review.'
+            : 'The statement is not eligible for automatic posting and remains in review.';
+        }
+      }
+
       return res.status(200).json({
         success: true,
-        ledgerPosted: false,
+        ledgerPosted: autoPost.posted,
         classificationAvailable: true,
-        message: 'Statement classified deterministically (review only; ledger not modified).',
-        preview,
+        autoPost,
+        message: autoPost.posted
+          ? autoPost.message
+          : 'Statement classified deterministically; it remains in review and the ledger was not modified.',
+        preview: responsePreview,
       });
     } catch (err) {
       return handleRouteError(res, err);
