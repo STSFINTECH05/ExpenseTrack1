@@ -30,6 +30,7 @@ const {
   formatCalendarDate,
   addCalendarDays,
   getDaysInCalendarMonth,
+  normalizeCalendarDateInput,
 } = require('../utils/istDate');
 
 // Canonical Intent Identifiers
@@ -176,50 +177,7 @@ const TRANSACTION_INTENT_TOOL_DEFINITION = {
  * @returns {{ valid: boolean, date: string|null, reason?: string, isDefault?: boolean }}
  */
 function validateCalendarDate(rawDate, options = {}) {
-  const refNow = options.now || new Date();
-  const todayStr = getIstTodayString(refNow);
-
-  if (rawDate === null || rawDate === undefined || (typeof rawDate === 'string' && rawDate.trim() === '')) {
-    return { valid: true, date: todayStr, isDefault: true };
-  }
-
-  if (typeof rawDate !== 'string') {
-    return { valid: false, date: null, reason: 'Date must be a string' };
-  }
-
-  const trimmed = rawDate.trim().toLowerCase();
-
-  if (trimmed === 'today' || trimmed === 'innikku' || trimmed === 'aaj') {
-    return { valid: true, date: todayStr };
-  }
-  if (trimmed === 'yesterday' || trimmed === 'nethu' || trimmed === 'kal') {
-    return { valid: true, date: addCalendarDays(todayStr, -1) };
-  }
-
-  const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!match) {
-    return { valid: false, date: null, reason: `Invalid format "${rawDate}". Expected YYYY-MM-DD.` };
-  }
-
-  const year = parseInt(match[1], 10);
-  const month = parseInt(match[2], 10);
-  const day = parseInt(match[3], 10);
-
-  if (month < 1 || month > 12) {
-    return { valid: false, date: null, reason: `Invalid month "${match[2]}". Month must be between 01 and 12.` };
-  }
-
-  const daysInMonth = getDaysInCalendarMonth(year, month);
-  if (day < 1 || day > daysInMonth) {
-    return {
-      valid: false,
-      date: null,
-      reason: `Invalid day "${match[3]}" for month ${match[2]} in year ${year} (max days: ${daysInMonth}).`,
-    };
-  }
-
-  const formatted = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-  return { valid: true, date: formatted };
+  return normalizeCalendarDateInput(rawDate, options);
 }
 
 /**

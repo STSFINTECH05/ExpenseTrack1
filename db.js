@@ -703,6 +703,14 @@ const initDatabase = async (client = pool) => {
     console.warn('⚠️ [STS FINTECH] Startup migration verification notice:', migrationErr.message);
   }
 
+  try {
+    await client.query(`
+      ALTER TABLE extracted_rows ADD COLUMN IF NOT EXISTS txn_time VARCHAR(16) NULL;
+    `);
+  } catch (colErr) {
+    console.warn('⚠️ [STS FINTECH] Non-fatal notice adding extracted_rows.txn_time:', colErr.message);
+  }
+
   console.log('✅ [STS FINTECH] PostgreSQL tables verified and initialized: "users", "wallets", "segregation", "payments", "goal_wallets", "finance_records", "split_groups", "ai_conversations", "bills", "goal_targets", "expenses", "statement_files".');
 };
 

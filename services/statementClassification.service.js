@@ -27,6 +27,7 @@ const {
   formatCounterpartyTitleCase,
 } = require('./descriptionNormalizer.service');
 const { paiseToDecimalString } = require('./statementAccuracyGate.service');
+const { formatCalendarDate } = require('../utils/istDate');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
@@ -126,18 +127,7 @@ function resolveFlowTuple({ suggestedType, flowType, flowNature, direction }) {
 }
 
 function formatPgDate(val) {
-  if (!val) return null;
-  if (typeof val === 'string') {
-    const t = val.trim().slice(0, 10);
-    return /^\d{4}-\d{2}-\d{2}$/.test(t) ? t : null;
-  }
-  if (val instanceof Date && !Number.isNaN(val.getTime())) {
-    const y = val.getFullYear();
-    const m = String(val.getMonth() + 1).padStart(2, '0');
-    const d = String(val.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-  return null;
+  return formatCalendarDate(val);
 }
 
 function parseIsoUtcMs(iso) {
@@ -619,6 +609,7 @@ async function classifyStatementForUser(userId, statementId) {
     if (
       Number(targetStmt.row_count_confirmed || 0) > 0 ||
       targetStmt.status === 'confirmed' ||
+      targetStmt.status === 'posted' ||
       targetStmt.status === 'partially_confirmed'
     ) {
       throw new StatementClassificationError(
@@ -1982,6 +1973,13 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
       throw new StatementClassificationError('ROW_NOT_FOUND', 'Extracted row not found.', 404);
     }
     const row = rowRes.rows[0];
+    if (row.stmt_status === 'confirmed' || row.stmt_status === 'posted') {
+      throw new StatementClassificationError(
+        'STATEMENT_ALREADY_CONFIRMED',
+        'Cannot edit rows on a statement that has already been confirmed or posted.',
+        409
+      );
+    }
     if (row.posted_segregation_id !== null) {
       throw new StatementClassificationError(
         'ROW_ALREADY_POSTED',
@@ -2042,10 +2040,22 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
       !payload.suggestedFlowType &&
       !payload.suggestedCategory;
 
+    const hasExplicitTypeEdit = Boolean(
+      payload.suggestedType || payload.suggestedFlowType || payload.suggestedFlowNature
+    );
+    const hasExplicitCategoryEdit =
+      typeof payload.suggestedCategory === 'string' && payload.suggestedCategory.trim().length > 0;
+    const typeChanged = hasExplicitTypeEdit && nextFlow.suggestedType !== row.suggested_type;
+    const categoryChanged =
+      hasExplicitCategoryEdit && nextCategory !== (row.suggested_category || 'General');
+    const isUserClassificationEdit = payload.confirmRow
+      ? typeChanged || categoryChanged
+      : hasExplicitTypeEdit || hasExplicitCategoryEdit;
+
     const nextIncluded =
       typeof payload.isIncluded === 'boolean'
         ? payload.isIncluded
-        : payload.isSkipped === false
+        : payload.isSkipped === false || payload.confirmRow
         ? row.duplicate_status !== 'exact_statement_duplicate'
         : Boolean(row.is_included);
     const nextNeedsReview =
@@ -2054,10 +2064,14 @@ async function updateExtractedRowClassificationForUser(userId, statementId, rowI
         : unskippingOnly
         ? Boolean(row.needs_review)
         : false;
-    const nextIsUserEdited = unskippingOnly ? Boolean(row.is_user_edited) : true;
+    const nextIsUserEdited = unskippingOnly
+      ? Boolean(row.is_user_edited)
+      : isUserClassificationEdit
+      ? true
+      : Boolean(row.is_user_edited);
     const nextReason = unskippingOnly
       ? row.classification_reason
-      : payload.confirmRow && !payload.suggestedType && !payload.suggestedCategory
+      : payload.confirmRow && !isUserClassificationEdit
       ? 'Confirmed by user during review'
       : 'Edited by user during review';
 
@@ -2342,13 +2356,20 @@ async function bulkUpdateExtractedRowsForUser(userId, statementId, { action, row
     await client.query('BEGIN');
 
     const stmtRes = await client.query(
-      `SELECT id
+      `SELECT id, status
        FROM statement_files
        WHERE id = $1 AND user_id = $2;`,
       [validStmtId, userId]
     );
     if (stmtRes.rows.length === 0) {
       throw new StatementClassificationError('STATEMENT_NOT_FOUND', 'Statement not found.', 404);
+    }
+    if (stmtRes.rows[0].status === 'confirmed' || stmtRes.rows[0].status === 'posted') {
+      throw new StatementClassificationError(
+        'STATEMENT_ALREADY_CONFIRMED',
+        'Cannot modify rows on a statement that has already been confirmed or posted.',
+        409
+      );
     }
 
     const scopeClause = scopedRowIds ? ' AND id = ANY($3::uuid[])' : '';
@@ -2371,7 +2392,6 @@ async function bulkUpdateExtractedRowsForUser(userId, statementId, { action, row
                  THEN 'passed'
                ELSE accuracy_status
              END,
-             is_user_edited = TRUE,
              classification_reason = CASE
                WHEN classification_reason IS NULL
                  OR classification_reason = ''

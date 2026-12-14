@@ -47,9 +47,10 @@
       "category": "Utilities & Bills",
       "direction": "debit",
       "source": "merchant_dictionary",
-      "patternRegex": "\\b(?:ELECTRICITY|BESCOM|TNPDCL|TNEB|TATA\\s*POWER|ADANI\\s*ELECTRICITY|MAHAVITARAN|MSEDCL|CESC|TORRENT\\s*POWER|UPPCL|DHBVN|PSPCL|POWER\\s*BILL|WATER\\s*BILL|BWSSB|DJB|PIPED\\s*GAS|IGL|MGL|ADANI\\s*GAS|POSTPAID|AIRTEL|JIO\\s*(?:FIBER|POSTPAID)?|VODAFONE|VI\\s*POSTPAID|BSNL|ACT\\s*FIBERNET|HATHWAY|BROADBAND|DTH|TATA\\s*PLAY|UTILITY|BBPS)\\b",
+      "patternRegex": "\\b(?:ELECTRICITY|BESCOM|TNPDCL|TNEB|TANGEDCO|KSEB|TSSPDCL|TSNPDCL|APDCL|APSPDCL|WBSEDCL|DGVCL|MGVCL|PGVCL|UGVCL|BSES|MSEB|TATA\\s*POWER|ADANI\\s*ELECTRICITY|MAHAVITARAN|MSEDCL|CESC|TORRENT\\s*POWER|UPPCL|DHBVN|PSPCL|POWER\\s*BILL|WATER\\s*BILL|BWSSB|DJB|PIPED\\s*GAS|IGL|MGL|ADANI\\s*GAS|POSTPAID|AIRTEL|JIO\\s*(?:FIBER|POSTPAID)?|VODAFONE|VI\\s*POSTPAID|BSNL|ACT\\s*FIBERNET|HATHWAY|BROADBAND|DTH|TATA\\s*PLAY|UTILITY|BBPS)\\b",
       "vpaLocalKeywords": [
-        "bescom", "tnpdcl", "tneb", "tatapower", "adanielectricity", "msedcl", "mahavitaran",
+        "bescom", "tnpdcl", "tneb", "tangedco", "kseb", "tsspdcl", "tsnpdcl", "wbsedcl", "bses", "mseb",
+        "tatapower", "adanielectricity", "msedcl", "mahavitaran",
         "cesc", "torrentpower", "uppcl", "bwssb", "igl", "mgl", "adanigas",
         "airtel", "jio", "myjio", "jiofiber", "vodafone", "bsnl", "actfibernet", "hathway", "tataplay", "tatasky", "bbps"
       ]
@@ -59,11 +60,11 @@
       "category": "Software Subscription",
       "direction": "debit",
       "source": "merchant_dictionary",
-      "patternRegex": "\\b(?:NETFLIX|SPOTIFY|AMAZON\\s*PRIME|PRIME\\s*VIDEO|HOTSTAR|DISNEY|YOUTUBE\\s*PREMIUM|APPLE\\.?COM|GOOGLE\\s*ONE|ICLOUD|ADOBE|FIGMA|NOTION|CHATGPT|OPENAI|GITHUB|SLACK|ZOOM|MICROSOFT\\s*365|CANVA|ZEE5|SONYLIV|SUBSCRIPTION|MEMBERSHIP)\\b",
+      "patternRegex": "\\b(?:NETFLIX|SPOTIFY|AMAZON\\s*PRIME|PRIME\\s*VIDEO|HOTSTAR|DISNEY|YOUTUBE\\s*PREMIUM|APPLE\\.?COM|GOOGLE\\s*ONE|ICLOUD|ADOBE|FIGMA|NOTION|CHATGPT|OPENAI|ANTHROPIC|CLAUDE|PERPLEXITY|GRAMMARLY|GITHUB|SLACK|ZOOM|MICROSOFT\\s*365|CANVA|ZEE5|SONYLIV|SONY\\s*LIV|JIOCINEMA|JIO\\s*CINEMA|LINKEDIN|DROPBOX|SUBSCRIPTION|MEMBERSHIP)\\b",
       "vpaLocalKeywords": [
         "netflix", "spotify", "amazonprime", "primevideo", "hotstar", "disney",
-        "youtube", "apple", "googleone", "adobe", "figma", "notion", "openai", "chatgpt",
-        "github", "slack", "zoom", "canva", "zee5", "sonyliv"
+        "youtube", "apple", "googleone", "adobe", "figma", "notion", "openai", "chatgpt", "anthropic", "perplexity", "grammarly",
+        "github", "slack", "zoom", "canva", "zee5", "sonyliv", "jiocinema", "linkedin"
       ]
     },
     {
@@ -106,10 +107,11 @@
       "category": "Operations & Travel",
       "direction": "debit",
       "source": "merchant_dictionary",
-      "patternRegex": "\\b(?:UBER|OLA|RAPIDO|IRCTC|INDIGO|AIR\\s*INDIA|VISTARA|AKASA|MAKEMYTRIP|GOIBIBO|REDBUS|METRO\\s*RAIL|FASTAG|PETROL|DIESEL|HPCL|BPCL|IOCL|INDIAN\\s*OIL)\\b",
+      "patternRegex": "\\b(?:UBER|OLA|RAPIDO|NAMMA\\s*YATRI|BLUSMART|IRCTC|INDIGO|AIR\\s*INDIA|VISTARA|AKASA|SPICEJET|MAKEMYTRIP|GOIBIBO|CLEARTRIP|IXIGO|EASEMYTRIP|OYO|AIRBNB|ZOOMCAR|REDBUS|METRO\\s*RAIL|DMRC|BMTC|FASTAG|PETROL|DIESEL|HPCL|BPCL|IOCL|INDIAN\\s*OIL|NAYARA|SHELL\\s*(?:INDIA|PETROL|FUEL|STATION|ENERGY))\\b",
       "vpaLocalKeywords": [
-        "uber", "ola", "rapido", "irctc", "indigo", "airindia", "akasa",
-        "makemytrip", "mmt", "goibibo", "redbus", "fastag", "hpcl", "bpcl", "iocl", "nammayatri"
+        "uber", "ola", "rapido", "nammayatri", "blusmart", "irctc", "indigo", "airindia", "vistara", "akasa", "spicejet",
+        "makemytrip", "mmt", "goibibo", "cleartrip", "ixigo", "easemytrip", "oyo", "airbnb", "zoomcar", "redbus", "fastag",
+        "hpcl", "bpcl", "iocl", "nayara", "shellindia", "shellpetrol"
       ]
     },
     {
@@ -136,10 +138,11 @@
       "category": "Food & Dining",
       "direction": "debit",
       "source": "merchant_dictionary",
-      "patternRegex": "\\b(?:SWIGGY|ZOMATO|BLINKIT|ZEPTO|INSTAMART|BIGBASKET|DMART|RELIANCE\\s*SMART|RELIANCE\\s*FRESH|JIOMART|KIRANA(?:\\s*STORE)?|SUPERMARKET|PROVISION\\s*STORE|STARBUCKS|CAFE\\s*COFFEE|MCDONALD|DOMINOS|PIZZA\\s*HUT|KFC|BURGER\\s*KING|RESTAURANT|FOOD|DINING)\\b",
+      "patternRegex": "\\b(?:SWIGGY|ZOMATO|BLINKIT|ZEPTO|INSTAMART|BIGBASKET|DMART|RELIANCE\\s*SMART|RELIANCE\\s*FRESH|JIOMART|KIRANA(?:\\s*STORE)?|SUPERMARKET|PROVISION\\s*STORE|STARBUCKS|CHAI\\s*POINT|THIRD\\s*WAVE|BLUE\\s*TOKAI|CHAAYOS|CAFE\\s*COFFEE|HALDIRAM|BIKANERVALA|SUBWAY|BARBEQUE\\s*NATION|MCDONALD|DOMINOS|PIZZA\\s*HUT|KFC|BURGER\\s*KING|FAASOS|BOX8|BEHROUZ|RESTAURANT|FOOD|DINING)\\b",
       "vpaLocalKeywords": [
         "swiggy", "zomato", "blinkit", "zepto", "instamart", "bigbasket",
-        "dmart", "jiomart", "starbucks", "mcdonalds", "dominos", "pizzahut", "kfc", "burgerking", "eatsure", "licious"
+        "dmart", "jiomart", "starbucks", "chaipoint", "thirdwave", "bluetokai", "chaayos",
+        "haldiram", "subway", "mcdonalds", "dominos", "pizzahut", "kfc", "burgerking", "eatsure", "licious", "faasos", "box8", "behrouz"
       ]
     },
     {
@@ -147,10 +150,10 @@
       "category": "Shopping",
       "direction": "debit",
       "source": "merchant_dictionary",
-      "patternRegex": "\\b(?:AMAZON\\s*IN|AMAZON\\s*INDIA|AMAZON\\s*PAY(?:\\s*INDIA)?|AMAZON|AMZN|FLIPKART|MYNTRA|AJIO|NYKAA|MEESHO|TATACLIQ|RELIANCE\\s*DIGITAL|CROMA|DECATHLON)\\b",
+      "patternRegex": "\\b(?:AMAZON\\s*IN|AMAZON\\s*INDIA|AMAZON\\s*PAY(?:\\s*INDIA)?|AMAZON|AMZN|FLIPKART|MYNTRA|AJIO|NYKAA|MEESHO|TATACLIQ|RELIANCE\\s*DIGITAL|CROMA|DECATHLON|LENSKART|PEPPERFRY|URBAN\\s*LADDER|IKEA|ZUDIO|WESTSIDE|PANTALOONS|SHOPPERS\\s*STOP|FIRSTCRY|PURPLLE|VIJAY\\s*SALES|BATA|PUMA|NIKE|ADIDAS|UNIQLO)\\b",
       "vpaLocalKeywords": [
         "amazon", "amzn", "flipkart", "myntra", "ajio", "nykaa", "meesho",
-        "tatacliq", "croma", "decathlon", "reliancedigital"
+        "tatacliq", "croma", "decathlon", "reliancedigital", "lenskart", "pepperfry", "ikea", "zudio", "westside", "pantaloons", "shoppersstop", "firstcry", "purplle", "vijaysales"
       ]
     },
     {
@@ -158,9 +161,9 @@
       "category": "General",
       "direction": "debit",
       "source": "merchant_dictionary",
-      "patternRegex": "\\b(?:BOOKMYSHOW|PHARMEASY|APOLLO\\s*PHARMACY|MEDPLUS|1MG|URBAN\\s*COMPANY)\\b",
+      "patternRegex": "\\b(?:BOOKMYSHOW|PHARMEASY|APOLLO\\s*(?:PHARMACY|HOSPITALS?)|MEDPLUS|1MG|URBAN\\s*COMPANY|URBANCLAP|PRACTO|CULT\\.?FIT|THYROCARE)\\b",
       "vpaLocalKeywords": [
-        "bookmyshow", "pharmeasy", "apollopharmacy", "medplus", "1mg", "tataneu", "urbancompany"
+        "bookmyshow", "pharmeasy", "apollopharmacy", "apollohospitals", "medplus", "1mg", "tataneu", "urbancompany", "urbanclap", "practo", "cultfit", "thyrocare"
       ]
     },
     {

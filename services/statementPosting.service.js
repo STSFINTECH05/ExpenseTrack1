@@ -738,10 +738,10 @@ async function postStatementToLedgerForUser(
          )
          VALUES (
            $1, $2, $3, $4,
-           $5, $6, $7::date, NULL, $8,
-           $9, $10::numeric, $11,
-           'bank_statement', $12, $13,
-           $14, $15, $16
+           $5, $6, $7::date, $8, $9,
+           $10, $11::numeric, $12,
+           'bank_statement', $13, $14,
+           $15, $16, $17
          )
          RETURNING id;`,
         [
@@ -752,6 +752,7 @@ async function postStatementToLedgerForUser(
           cleanName,
           cleanDesc,
           item.txnDate,
+          r.txn_time ? String(r.txn_time).slice(0, 16) : null,
           schedule,
           walletLabel,
           amountDecimal,

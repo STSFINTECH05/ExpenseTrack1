@@ -32,9 +32,11 @@ function csrfProtection(req, res, next) {
   const publicAuthPaths = [
     '/api/auth/login',
     '/api/auth/register',
+    '/api/auth/demo',
     '/api/auth/csrf',
     '/auth/login',
     '/auth/register',
+    '/auth/demo',
     '/auth/csrf',
   ];
 

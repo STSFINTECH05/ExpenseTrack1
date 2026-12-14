@@ -18,6 +18,10 @@ const {
   isValidIsoDate,
   parseDecimalToPaise,
   paiseToDecimalString,
+  formatAccuracyFlagReason,
+  computeStatementReconciliationFields,
+  emptyStatementRowCounts,
+  getStatementRowCountsFromSql,
 } = require('./statementAccuracyGate.service');
 const {
   setInMemoryPdfPassword,
@@ -26,7 +30,16 @@ const {
 } = require('./statementPasswordCache.service');
 const { getClassificationPreviewContext } = require('./statementClassification.service');
 const { computeStatementWitnessKeys } = require('../utils/statementWitness');
-const { detectChannel, extractAndNormalizeCounterparty } = require('./descriptionNormalizer.service');
+const {
+  detectChannel,
+  extractAndNormalizeCounterparty,
+  buildCounterpartyMatchKey,
+} = require('./descriptionNormalizer.service');
+const {
+  formatCalendarDate,
+  extractNormalizedTime,
+  normalizeCalendarDateInput,
+} = require('../utils/istDate');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const IMAGE_ONLY_FORMATS = new Set(['jpg', 'png', 'heic', 'photo_group']);
@@ -60,18 +73,7 @@ function sha256Hex(str) {
 }
 
 function formatPgDate(val) {
-  if (!val) return null;
-  if (typeof val === 'string') {
-    const trimmed = val.trim().slice(0, 10);
-    return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : null;
-  }
-  if (val instanceof Date && !Number.isNaN(val.getTime())) {
-    const y = val.getFullYear();
-    const m = String(val.getMonth() + 1).padStart(2, '0');
-    const d = String(val.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-  return null;
+  return formatCalendarDate(val);
 }
 
 function addDaysCalendar(isoDate, deltaDays) {
@@ -116,7 +118,8 @@ function mapStatementFormatToLayoutFormat(fileFormat) {
   return null;
 }
 
-function formatPreviewStatement(row) {
+function formatPreviewStatement(row, counts = null) {
+  const recon = computeStatementReconciliationFields(row);
   return {
     id: row.id,
     importJobId: row.import_job_id,
@@ -135,8 +138,10 @@ function formatPreviewStatement(row) {
     periodStart: formatPgDate(row.period_start),
     periodEnd: formatPgDate(row.period_end),
     statementMonths: Array.isArray(row.statement_months) ? row.statement_months : [],
-    openingBalance: row.opening_balance !== null && row.opening_balance !== undefined ? String(row.opening_balance) : null,
-    closingBalance: row.closing_balance !== null && row.closing_balance !== undefined ? String(row.closing_balance) : null,
+    openingBalance: recon.openingBalance,
+    closingBalance: recon.closingBalance,
+    computedClosing: recon.computedClosing,
+    difference: recon.difference,
     openingSource: row.reconciliation_details?.openingSource || null,
     closingSource: row.reconciliation_details?.closingSource || null,
     tailIndependentlyVerified:
@@ -146,10 +151,7 @@ function formatPreviewStatement(row) {
     totalCredits: row.total_credits !== null && row.total_credits !== undefined ? String(row.total_credits) : '0.00',
     totalDebits: row.total_debits !== null && row.total_debits !== undefined ? String(row.total_debits) : '0.00',
     reconciliationStatus: row.reconciliation_status || 'unverified',
-    reconciliationDelta:
-      row.reconciliation_delta !== null && row.reconciliation_delta !== undefined
-        ? String(row.reconciliation_delta)
-        : null,
+    reconciliationDelta: recon.difference,
     reconciliationDetails: row.reconciliation_details || null,
     status: row.status,
     errorCode: row.error_code || null,
@@ -157,6 +159,7 @@ function formatPreviewStatement(row) {
     rowCountExtracted: Number(row.row_count_extracted || 0),
     rowCountFailed: Number(row.row_count_failed || 0),
     rowCountConfirmed: Number(row.row_count_confirmed || 0),
+    counts: counts || emptyStatementRowCounts(),
     confirmedAt: row.confirmed_at || null,
     lastPostedImportJobId: row.last_posted_import_job_id || null,
     extractedAt: row.extracted_at || null,
@@ -185,12 +188,22 @@ function formatExtractedRowForPreview(row) {
     (counterpartyKey && /^[6-9]\d{9}$|^91[6-9]\d{9}$/.test(counterpartyKey)) ||
       /^Phone\s+[6-9]\d{9}$/i.test(String(counterpartyDisplay || ''))
   );
+  const accuracyErrors = Array.isArray(row.accuracy_errors) ? row.accuracy_errors : [];
+  const hasAccuracyError =
+    row.accuracy_status === 'failed' || Boolean(row.precision_flagged) || accuracyErrors.length > 0;
+  const flagReason = hasAccuracyError
+    ? formatAccuracyFlagReason(accuracyErrors) || 'Row flagged for review.'
+    : row.duplicate_status === 'potential_manual_duplicate' || row.needs_review
+    ? row.classification_reason || null
+    : null;
+  const editedByUser = Boolean(row.is_user_edited);
 
   return {
     id: row.id,
     rowIndex: Number(row.row_index),
     pageNumber: Number(row.page_number || 1),
     txnDate: formatPgDate(row.txn_date),
+    txnTime: row.txn_time || null,
     statementMonth: row.statement_month || null,
     rawDateText: row.raw_date_text || null,
     direction: row.direction || null,
@@ -215,7 +228,9 @@ function formatExtractedRowForPreview(row) {
     appliedRuleId: row.applied_rule_id || null,
     precisionFlagged: Boolean(row.precision_flagged),
     accuracyStatus: row.accuracy_status || 'passed',
-    accuracyErrors: Array.isArray(row.accuracy_errors) ? row.accuracy_errors : [],
+    accuracyErrors,
+    flagReason,
+    flag_reason: flagReason,
     extractionConfidence:
       row.extraction_confidence !== null && row.extraction_confidence !== undefined
         ? String(row.extraction_confidence)
@@ -224,7 +239,9 @@ function formatExtractedRowForPreview(row) {
     duplicateOfSegregationId: row.duplicate_of_segregation_id || null,
     witnessKey: row.witness_key || null,
     isIncluded: Boolean(row.is_included),
-    isUserEdited: Boolean(row.is_user_edited),
+    isUserEdited: editedByUser,
+    editedByUser,
+    edited_by_user: editedByUser,
     isSkipped: Boolean(row.is_skipped),
     skippedAt: row.skipped_at || null,
     postedSegregationId: row.posted_segregation_id || null,
@@ -411,8 +428,47 @@ async function detectDuplicatesReadOnly(client, userId, statementId, evaluatedRo
     }
   }
 
-  // 2. Layer 3: Potential matches against manual segregation entries (FLAG ONLY, keep is_included = TRUE)
-  const validDates = evaluatedRows.map((r) => r.txnDate).filter(Boolean).sort();
+  // 2. Layer 2b: Cross-statement & intra-statement normalized payee+amount+date overlap
+  const distinctDates = Array.from(new Set(evaluatedRows.map((r) => r.txnDate).filter(Boolean)));
+  const crossNormMap = new Map();
+  if (distinctDates.length > 0) {
+    const crossNormRes = await client.query(
+      `SELECT er.txn_date, er.direction, er.amount_paise, er.balance_after_paise,
+              er.raw_description, er.clean_merchant, er.detected_channel, er.bank_reference,
+              er.counterparty_key, er.normalized_counterparty, er.posted_segregation_id
+       FROM extracted_rows er
+       INNER JOIN statement_files sf
+         ON sf.id = er.statement_file_id AND sf.user_id = er.user_id
+       WHERE er.user_id = $1
+         AND er.statement_file_id <> $2
+         AND sf.status IN ('ready_for_review', 'partially_confirmed', 'confirmed', 'posted')
+         AND er.txn_date = ANY($3::date[])
+       ORDER BY (er.posted_segregation_id IS NOT NULL) DESC, er.created_at ASC;`,
+      [userId, statementId, distinctDates]
+    );
+    for (const er of crossNormRes.rows) {
+      const erDate = formatPgDate(er.txn_date);
+      if (!erDate || !er.direction || er.amount_paise === null) continue;
+      let cpKey = er.counterparty_key || er.normalized_counterparty || null;
+      if (!cpKey) {
+        const ch = er.detected_channel || detectChannel(er.raw_description);
+        const cp = extractAndNormalizeCounterparty(er.raw_description, er.clean_merchant, ch);
+        cpKey = cp.counterpartyKey || cp.normalizedCounterparty || er.clean_merchant;
+      }
+      const normKey = buildCounterpartyMatchKey(cpKey);
+      if (!normKey) continue;
+      const composite = `${erDate}|${er.direction}|${String(er.amount_paise)}|${normKey}`;
+      if (!crossNormMap.has(composite)) crossNormMap.set(composite, []);
+      crossNormMap.get(composite).push({
+        postedSegregationId: er.posted_segregation_id || null,
+        balanceAfterPaise: er.balance_after_paise !== null ? BigInt(er.balance_after_paise) : null,
+        used: false,
+      });
+    }
+  }
+
+  // 3. Layer 3: Potential matches against manual segregation entries (FLAG ONLY, keep is_included = TRUE)
+  const validDates = distinctDates.sort();
   const manualCandidatesByAmount = new Map();
 
   if (validDates.length > 0) {
@@ -440,6 +496,8 @@ async function detectDuplicatesReadOnly(client, userId, statementId, evaluatedRo
     }
   }
 
+  const seenIntraKeys = new Set();
+
   return evaluatedRows.map((row, i) => {
     const fp = fingerprints[i];
     const wk = witnessKeys[i] || null;
@@ -455,6 +513,51 @@ async function detectDuplicatesReadOnly(client, userId, statementId, evaluatedRo
     }
 
     if (row.txnDate && row.direction && row.amountPaise !== null) {
+      const ch = detectChannel(row.rawDescription);
+      const cp = extractAndNormalizeCounterparty(row.rawDescription, row.cleanMerchant, ch);
+      const normKey = buildCounterpartyMatchKey(cp.counterpartyKey || cp.normalizedCounterparty || row.cleanMerchant);
+      if (normKey) {
+        const composite = `${row.txnDate}|${row.direction}|${row.amountPaise.toString()}|${normKey}`;
+        const crossCandidates = crossNormMap.get(composite) || [];
+        const crossMatch = crossCandidates.find(
+          (c) =>
+            !c.used &&
+            (row.balanceAfterPaise === null ||
+              c.balanceAfterPaise === null ||
+              c.balanceAfterPaise === row.balanceAfterPaise)
+        );
+        if (crossMatch) {
+          crossMatch.used = true;
+          return {
+            rowFingerprint: fp,
+            witnessKey: wk,
+            duplicateStatus: 'exact_statement_duplicate',
+            duplicateOfSegregationId: crossMatch.postedSegregationId,
+            isIncluded: false,
+          };
+        }
+
+        // Intra-statement duplicate detection (preserves same-day distinct purchases that differ in running balance)
+        let intraDisc = null;
+        if (row.balanceAfterPaise !== null) {
+          intraDisc = `${composite}|bal:${row.balanceAfterPaise.toString()}`;
+        } else if (row.bankReference) {
+          intraDisc = `${composite}|ref:${String(row.bankReference).trim().toUpperCase()}`;
+        } else {
+          intraDisc = `${composite}|narr:${normalizeNarrationForFingerprint(row.rawDescription)}`;
+        }
+        if (seenIntraKeys.has(intraDisc)) {
+          return {
+            rowFingerprint: fp,
+            witnessKey: wk,
+            duplicateStatus: 'exact_statement_duplicate',
+            duplicateOfSegregationId: null,
+            isIncluded: false,
+          };
+        }
+        seenIntraKeys.add(intraDisc);
+      }
+
       const key = `${row.direction}:${row.amountPaise.toString()}`;
       const candidates = manualCandidatesByAmount.get(key) || [];
       const manualMatch = candidates.find((c) => calendarDayDiff(c.date, row.txnDate) <= 1);
@@ -498,6 +601,7 @@ async function extractStatementForUser(userId, statementId, { password = null } 
   if (
     Number(stmt.row_count_confirmed || 0) > 0 ||
     stmt.status === 'confirmed' ||
+    stmt.status === 'posted' ||
     stmt.status === 'partially_confirmed'
   ) {
     throw new StatementExtractionServiceError(
@@ -806,10 +910,16 @@ async function extractStatementForUser(userId, statementId, { password = null } 
       const r = accuracy.rows[i];
       const dup = dupInfos[i];
 
+      const rowTime =
+        r.txnTime ||
+        extractNormalizedTime(r.rawDateText) ||
+        extractNormalizedTime(r.rawDescription) ||
+        null;
+
       await client.query(
         `INSERT INTO extracted_rows (
            statement_file_id, user_id, bank_account_id, row_index, page_number,
-           txn_date, raw_date_text, direction,
+           txn_date, txn_time, raw_date_text, direction,
            amount, amount_paise, raw_amount_text,
            balance_after, balance_after_paise, raw_balance_text,
            raw_description, clean_merchant, bank_reference,
@@ -821,15 +931,15 @@ async function extractStatementForUser(userId, statementId, { password = null } 
          )
          VALUES (
            $1, $2, $3, $4, $5,
-           $6, $7, $8,
-           $9, $10, $11,
-           $12, $13, $14,
-           $15, $16, $17,
+           $6, $7, $8, $9,
+           $10, $11, $12,
+           $13, $14, $15,
+           $16, $17, $18,
            NULL, NULL, NULL, NULL,
            NULL, NULL,
-           $18, $19, $20, $21::jsonb,
-           $22, $23, $24, $25,
-           $26
+           $19, $20, $21, $22::jsonb,
+           $23, $24, $25, $26,
+           $27
          );`,
         [
           validId,
@@ -838,6 +948,7 @@ async function extractStatementForUser(userId, statementId, { password = null } 
           r.rowIndex,
           r.pageNumber,
           r.txnDate,
+          rowTime,
           r.rawDateText,
           r.direction,
           r.amountDecimal,
@@ -958,7 +1069,8 @@ async function getStatementPreviewForUser(userId, statementId) {
     throw new StatementExtractionServiceError('STATEMENT_NOT_FOUND', 'Statement not found.', 404);
   }
 
-  const stmt = formatPreviewStatement(stmtRes.rows[0]);
+  const counts = await getStatementRowCountsFromSql(pool, userId, validId);
+  const stmt = formatPreviewStatement(stmtRes.rows[0], counts);
   const rowsRes = await pool.query(
     `SELECT *
      FROM extracted_rows
@@ -1054,13 +1166,19 @@ async function getStatementPreviewForUser(userId, statementId) {
 
   return {
     statement: stmt,
+    counts,
+    computedClosing: stmt.computedClosing,
+    difference: stmt.difference,
     monthSummaries,
     rows: formattedRows,
     duplicateSummary: {
       exactStatementDuplicates,
       potentialManualDuplicates,
     },
-    ledgerPosted: stmt.status === 'confirmed' || stmt.status === 'partially_confirmed',
+    ledgerPosted:
+      stmt.status === 'confirmed' ||
+      stmt.status === 'posted' ||
+      stmt.status === 'partially_confirmed',
     ledgerPostingEnabled,
     lastPostingJob,
     ...classificationContext,
@@ -1101,48 +1219,12 @@ function buildIsoDateIfValid(year, month, day) {
   return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
-function normalizeFallbackIsoDate(raw) {
+function normalizeFallbackIsoDate(raw, context = {}) {
   if (raw === null || raw === undefined) return null;
   const s = String(raw).trim();
   if (!s) return null;
-
-  // YYYY-MM-DD or YYYY/MM/DD
-  let m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/.exec(s);
-  if (m) {
-    return buildIsoDateIfValid(Number(m[1]), Number(m[2]), Number(m[3]));
-  }
-
-  // DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY
-  m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})(?:\s.*)?$/.exec(s);
-  if (m) {
-    return buildIsoDateIfValid(Number(m[3]), Number(m[2]), Number(m[1]));
-  }
-
-  // DD/MM/YY, DD-MM-YY, DD.MM.YY
-  m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2})(?:\s.*)?$/.exec(s);
-  if (m) {
-    const yy = Number(m[3]);
-    const fullYear = yy >= 70 ? 1900 + yy : 2000 + yy;
-    return buildIsoDateIfValid(fullYear, Number(m[2]), Number(m[1]));
-  }
-
-  // DD MMM YYYY or DD-MMM-YYYY or DD-MMM-YY
-  m = /^(\d{1,2})[\s-]+([A-Za-z]{3,9})[\s,-]+(\d{2,4})$/.exec(s);
-  if (m) {
-    const mo = MONTH_MAP[m[2].toLowerCase()];
-    let yr = Number(m[3]);
-    if (yr < 100) yr = yr >= 70 ? 1900 + yr : 2000 + yr;
-    if (mo) return buildIsoDateIfValid(yr, mo, Number(m[1]));
-  }
-
-  // MMM DD, YYYY
-  m = /^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})$/.exec(s);
-  if (m) {
-    const mo = MONTH_MAP[m[1].toLowerCase()];
-    if (mo) return buildIsoDateIfValid(Number(m[3]), mo, Number(m[2]));
-  }
-
-  return null;
+  const parsed = normalizeCalendarDateInput(s, context);
+  return parsed.valid && !parsed.isDefault ? parsed.date : null;
 }
 
 function normalizeFallbackDirection(rawDir, rawAmountText = null) {
@@ -1548,10 +1630,10 @@ async function extractRawContentFromBuffer(fileBuffer, fileFormat, password = nu
 }
 
 const PDF_LINE_DATE_PREFIX_REGEX =
-  /^(?:\d{1,4}\s+)?((?:\d{4}[-/]\d{1,2}[-/]\d{1,2})|(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})|(?:\d{1,2}[\s-]+[A-Za-z]{3,9}[\s,-]+\d{2,4}))(?:\s+(.*))?$/;
+  /^(?:\d{1,4}\s+)?((?:\d{4}[-/]\d{1,2}[-/]\d{1,2})|(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})|(?:\d{1,2}[\s-]+[A-Za-z]{3,9}[\s,-]+\d{2,4})|(?:\d{1,2}[\s-]+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*)|(?:\d{1,2}[-/]\d{1,2}))(?:\s+(.*))?$/i;
 
 const PDF_LEADING_SECOND_DATE_REGEX =
-  /^((?:\d{4}[-/]\d{1,2}[-/]\d{1,2})|(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})|(?:\d{1,2}[\s-]+[A-Za-z]{3,9}[\s,-]+\d{2,4}))(?:\s+(.*))?$/;
+  /^((?:\d{4}[-/]\d{1,2}[-/]\d{1,2})|(?:\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})|(?:\d{1,2}[\s-]+[A-Za-z]{3,9}[\s,-]+\d{2,4})|(?:\d{1,2}[\s-]+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*)|(?:\d{1,2}[-/]\d{1,2}))(?:\s+(.*))?$/i;
 
 const PDF_MONEY_TOKEN_REGEX =
   /(?:^|[\s|])((?:[+-]?\s*(?:₹|INR|RS\.?)?\s*(?:\d{1,3}(?:,\d{2,3})+|\d+)\.\d{1,3}(?:\s*(?:CR|DR)\.?)?|\(\s*(?:₹|INR|RS\.?)?\s*[\d,]+\.\d{1,3}\s*\)|[+-]?\s*(?:₹|INR|RS\.?)\s*[\d,]+(?:\.\d{1,3})?(?:\s*(?:CR|DR)\.?)?|(?:₹|INR|RS\.?)?\s*(?:\d{1,3}(?:,\d{2,3})+|\d+)(?:\.\d{1,3})?\s*(?:CR|DR)\.?))(?=$|[\s|])/gi;
@@ -1783,6 +1865,7 @@ function parsePdfTransactionBlock(block, columnOrder = 'debit_first') {
   return {
     page_number: block.pageNumber,
     date: block.txnDate,
+    txn_time: block.txnTime || extractNormalizedTime(body) || null,
     raw_date_text: block.rawDateText,
     description: narration,
     clean_merchant: normalizedCp.normalizedCounterparty || narration,
@@ -1840,12 +1923,16 @@ function parsePdfPagesDeterministically(rawContent) {
 
       const dateMatch = PDF_LINE_DATE_PREFIX_REGEX.exec(line);
       if (dateMatch) {
-        const iso = normalizeFallbackIsoDate(dateMatch[1]);
+        const iso = normalizeFallbackIsoDate(dateMatch[1], {
+          periodStart: meta.period_start,
+          periodEnd: meta.period_end,
+        });
         if (iso) {
           currentBlock = {
             pageNumber,
             rawDateText: dateMatch[1].trim(),
             txnDate: iso,
+            txnTime: extractNormalizedTime(line),
             lines: [String(dateMatch[2] || '').trim()],
           };
           blocks.push(currentBlock);
@@ -1855,6 +1942,9 @@ function parsePdfPagesDeterministically(rawContent) {
 
       if (currentBlock) {
         currentBlock.lines.push(line);
+        if (!currentBlock.txnTime) {
+          currentBlock.txnTime = extractNormalizedTime(line);
+        }
       }
     }
   }
@@ -2047,7 +2137,12 @@ function parseTabularRecordsDeterministically(rawContent) {
 
     rawRows.push({
       page_number: 1,
-      date: normalizeFallbackIsoDate(rawDate) || rawDate,
+      date:
+        normalizeFallbackIsoDate(rawDate, {
+          periodStart: meta.period_start,
+          periodEnd: meta.period_end,
+        }) || rawDate,
+      txn_time: extractNormalizedTime(rawDate) || extractNormalizedTime(cleanDesc) || null,
       raw_date_text: rawDate || null,
       description: cleanDesc,
       clean_merchant: normCp.normalizedCounterparty || cleanDesc,
@@ -2074,12 +2169,16 @@ function finalizeFallbackExtractionPayload({
   metadata = {},
   rawRows = [],
 }) {
+  const dateContext = {
+    periodStart: metadata.period_start || null,
+    periodEnd: metadata.period_end || null,
+  };
   const normalizedRows = (Array.isArray(rawRows) ? rawRows : []).map((r, idx) => {
     const rawDateText = r.raw_date_text || r.date || r.txn_date || null;
     const txnDate =
-      normalizeFallbackIsoDate(r.txn_date) ||
-      normalizeFallbackIsoDate(r.date) ||
-      normalizeFallbackIsoDate(rawDateText);
+      normalizeFallbackIsoDate(r.txn_date, dateContext) ||
+      normalizeFallbackIsoDate(r.date, dateContext) ||
+      normalizeFallbackIsoDate(rawDateText, dateContext);
 
     const rawAmountText =
       r.raw_amount_text !== undefined && r.raw_amount_text !== null
@@ -2120,11 +2219,17 @@ function finalizeFallbackExtractionPayload({
     )
       .trim()
       .slice(0, 255);
+    const txnTime =
+      r.txn_time ||
+      extractNormalizedTime(rawDateText) ||
+      extractNormalizedTime(rawDescription) ||
+      null;
 
     return {
       row_index: idx,
       page_number: Number.isInteger(r.page_number) && r.page_number >= 1 ? r.page_number : 1,
       txn_date: txnDate,
+      txn_time: txnTime ? String(txnTime).slice(0, 16) : null,
       raw_date_text: rawDateText ? String(rawDateText).slice(0, 64) : null,
       direction,
       amount_str: amountStr,

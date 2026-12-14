@@ -23,6 +23,12 @@ const {
   clearInMemoryPdfPassword,
 } = require('./statementPasswordCache.service');
 const { recalculateImportJobForExtraction } = require('./statementExtraction.service');
+const { formatCalendarDate } = require('../utils/istDate');
+const {
+  computeStatementReconciliationFields,
+  emptyStatementRowCounts,
+  getStatementRowCountsFromSql,
+} = require('./statementAccuracyGate.service');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ALLOWED_ACCOUNT_TYPES = ['savings', 'current', 'credit_card', 'wallet', 'other'];
@@ -58,21 +64,12 @@ function formatPublicBankAccount(row) {
 }
 
 function formatPgDateOnly(val) {
-  if (!val) return null;
-  if (typeof val === 'string') {
-    const trimmed = val.trim().slice(0, 10);
-    return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : null;
-  }
-  if (val instanceof Date && !Number.isNaN(val.getTime())) {
-    const y = val.getFullYear();
-    const m = String(val.getMonth() + 1).padStart(2, '0');
-    const d = String(val.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-  return null;
+  return formatCalendarDate(val);
 }
 
-function formatPublicStatement(row, pages = []) {
+function formatPublicStatement(row, pages = [], counts = null) {
+  const recon = computeStatementReconciliationFields(row);
+  const resolvedCounts = counts || emptyStatementRowCounts();
   return {
     id: row.id,
     importJobId: row.import_job_id,
@@ -91,14 +88,10 @@ function formatPublicStatement(row, pages = []) {
     periodStart: formatPgDateOnly(row.period_start),
     periodEnd: formatPgDateOnly(row.period_end),
     statementMonths: Array.isArray(row.statement_months) ? row.statement_months : [],
-    openingBalance:
-      row.opening_balance !== null && row.opening_balance !== undefined
-        ? String(row.opening_balance)
-        : null,
-    closingBalance:
-      row.closing_balance !== null && row.closing_balance !== undefined
-        ? String(row.closing_balance)
-        : null,
+    openingBalance: recon.openingBalance,
+    closingBalance: recon.closingBalance,
+    computedClosing: recon.computedClosing,
+    difference: recon.difference,
     openingSource: row.reconciliation_details?.openingSource || null,
     closingSource: row.reconciliation_details?.closingSource || null,
     tailIndependentlyVerified:
@@ -122,6 +115,7 @@ function formatPublicStatement(row, pages = []) {
     rowCountExtracted: Number(row.row_count_extracted || 0),
     rowCountFailed: Number(row.row_count_failed || 0),
     rowCountConfirmed: Number(row.row_count_confirmed || 0),
+    counts: resolvedCounts,
     confirmedAt: row.confirmed_at || null,
     lastPostedImportJobId: row.last_posted_import_job_id || null,
     extractedAt: row.extracted_at || null,
@@ -842,7 +836,11 @@ async function listUserStatements(userId) {
     pagesByStmt.get(p.statement_file_id).push(p);
   }
 
-  return stmtRes.rows.map((row) => formatPublicStatement(row, pagesByStmt.get(row.id) || []));
+  const countsByStmt = await getStatementRowCountsFromSql(pool, userId, stmtIds);
+
+  return stmtRes.rows.map((row) =>
+    formatPublicStatement(row, pagesByStmt.get(row.id) || [], countsByStmt.get(row.id))
+  );
 }
 
 async function getUserStatementById(userId, statementId) {
@@ -867,7 +865,8 @@ async function getUserStatementById(userId, statementId) {
     [validId, userId]
   );
 
-  return formatPublicStatement(stmtRes.rows[0], pagesRes.rows);
+  const counts = await getStatementRowCountsFromSql(pool, userId, validId);
+  return formatPublicStatement(stmtRes.rows[0], pagesRes.rows, counts);
 }
 
 async function getImportJobForUser(userId, jobId) {
@@ -894,6 +893,7 @@ async function getImportJobForUser(userId, jobId) {
 
   const stmtIds = stmtRes.rows.map((r) => r.id);
   const pagesByStmt = new Map();
+  let countsByStmt = new Map();
   if (stmtIds.length > 0) {
     const pagesRes = await pool.query(
       `SELECT *
@@ -906,9 +906,12 @@ async function getImportJobForUser(userId, jobId) {
       if (!pagesByStmt.has(p.statement_file_id)) pagesByStmt.set(p.statement_file_id, []);
       pagesByStmt.get(p.statement_file_id).push(p);
     }
+    countsByStmt = await getStatementRowCountsFromSql(pool, userId, stmtIds);
   }
 
-  const statements = stmtRes.rows.map((s) => formatPublicStatement(s, pagesByStmt.get(s.id) || []));
+  const statements = stmtRes.rows.map((s) =>
+    formatPublicStatement(s, pagesByStmt.get(s.id) || [], countsByStmt.get(s.id))
+  );
   return formatPublicJob(jobRes.rows[0], statements);
 }
 

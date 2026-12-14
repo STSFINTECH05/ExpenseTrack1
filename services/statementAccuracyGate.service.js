@@ -101,6 +101,202 @@ function paiseToDecimalString(paise) {
   return `${neg ? '-' : ''}${whole.toString()}.${frac}`;
 }
 
+const ACCURACY_ERROR_DESCRIPTIONS = Object.freeze({
+  INVALID_DIRECTION:
+    'Transaction direction (Credit/Debit) could not be determined from Dr/Cr markers or running balance.',
+  AMBIGUOUS_DIRECTION:
+    'Transaction has conflicting or ambiguous Credit/Debit markers.',
+  UNRECOGNIZED_DR_CR_MARKER:
+    'Unrecognized Dr/Cr indicator in statement row.',
+  INVALID_OR_MISSING_DATE:
+    'Transaction date is missing or invalid.',
+  PRECISION_GT_2_DECIMALS:
+    'Amount has more than 2 decimal places; verify exact value without rounding.',
+  BALANCE_PRECISION_GT_2_DECIMALS:
+    'Running balance has more than 2 decimal places; verify exact value.',
+  MISSING_AMOUNT:
+    'Transaction amount is missing.',
+  INVALID_OR_ZERO_AMOUNT:
+    'Transaction amount is invalid or zero.',
+  AMOUNT_EXCEEDS_LIMIT:
+    'Transaction amount exceeds supported numeric precision limit.',
+  INVALID_DECIMAL_STRING:
+    'Transaction amount has an unrecognized numeric format.',
+});
+
+function formatAccuracyFlagReason(errors = []) {
+  const list = Array.isArray(errors) ? errors.filter(Boolean) : [];
+  if (list.length === 0) return null;
+  const messages = [];
+  for (const code of list) {
+    const key = String(code).trim();
+    if (ACCURACY_ERROR_DESCRIPTIONS[key]) {
+      messages.push(ACCURACY_ERROR_DESCRIPTIONS[key]);
+    } else if (key.startsWith('BALANCE_')) {
+      messages.push(`Running balance validation failed (${key}).`);
+    } else {
+      messages.push(key.replace(/_/g, ' ').toLowerCase());
+    }
+  }
+  return Array.from(new Set(messages)).join(' ');
+}
+
+function toBigIntPaiseFromRowFields(paiseCol, decimalCol) {
+  if (paiseCol !== null && paiseCol !== undefined && String(paiseCol).trim() !== '') {
+    try {
+      return BigInt(paiseCol);
+    } catch {
+      // Fall back to parsing decimalCol
+    }
+  }
+  if (decimalCol !== null && decimalCol !== undefined && String(decimalCol).trim() !== '') {
+    const parsed = parseDecimalToPaise(decimalCol);
+    if (parsed.valid) return parsed.paise;
+  }
+  return null;
+}
+
+function computeStatementReconciliationFields(row) {
+  if (!row) {
+    return {
+      openingBalance: null,
+      closingBalance: null,
+      computedClosing: null,
+      difference: null,
+    };
+  }
+
+  const openingPaise = toBigIntPaiseFromRowFields(row.opening_balance_paise, row.opening_balance);
+  const closingPaise = toBigIntPaiseFromRowFields(row.closing_balance_paise, row.closing_balance);
+  const creditsPaise =
+    toBigIntPaiseFromRowFields(row.total_credits_paise, row.total_credits) ?? 0n;
+  const debitsPaise =
+    toBigIntPaiseFromRowFields(row.total_debits_paise, row.total_debits) ?? 0n;
+
+  const computedClosingPaise =
+    openingPaise !== null ? openingPaise + creditsPaise - debitsPaise : null;
+
+  let differencePaise = toBigIntPaiseFromRowFields(
+    row.reconciliation_delta_paise,
+    row.reconciliation_delta
+  );
+  if (differencePaise === null && closingPaise !== null && computedClosingPaise !== null) {
+    differencePaise = closingPaise - computedClosingPaise;
+  }
+
+  const fallbackExpected =
+    row.reconciliation_details?.checks?.opening_closing_reconciliation?.expectedClosingBalance ||
+    null;
+
+  return {
+    openingBalance:
+      openingPaise !== null
+        ? paiseToDecimalString(openingPaise)
+        : row.opening_balance !== null && row.opening_balance !== undefined
+        ? String(row.opening_balance)
+        : null,
+    closingBalance:
+      closingPaise !== null
+        ? paiseToDecimalString(closingPaise)
+        : row.closing_balance !== null && row.closing_balance !== undefined
+        ? String(row.closing_balance)
+        : null,
+    computedClosing:
+      computedClosingPaise !== null
+        ? paiseToDecimalString(computedClosingPaise)
+        : fallbackExpected,
+    difference:
+      differencePaise !== null
+        ? paiseToDecimalString(differencePaise)
+        : row.reconciliation_delta !== null && row.reconciliation_delta !== undefined
+        ? String(row.reconciliation_delta)
+        : null,
+  };
+}
+
+function emptyStatementRowCounts() {
+  return {
+    totalRows: 0,
+    flagged: 0,
+    uncategorised: 0,
+    confirmed: 0,
+    skipped: 0,
+    posted: 0,
+    needsReview: 0,
+    duplicates: 0,
+    potentialManualDuplicates: 0,
+  };
+}
+
+/**
+ * Single authoritative SQL row-count aggregator used by both statement summary
+ * and preview endpoints so dashboard & review drawer counts never diverge.
+ */
+async function getStatementRowCountsFromSql(clientOrPool, userId, statementIds) {
+  const isArrayInput = Array.isArray(statementIds);
+  const ids = (isArrayInput ? statementIds : [statementIds]).filter(Boolean);
+  const countsById = new Map();
+  for (const id of ids) {
+    countsById.set(id, emptyStatementRowCounts());
+  }
+
+  if (ids.length === 0) {
+    return isArrayInput ? countsById : emptyStatementRowCounts();
+  }
+
+  const res = await clientOrPool.query(
+    `SELECT
+       statement_file_id,
+       COUNT(*)::int AS total_rows,
+       COUNT(*) FILTER (
+         WHERE accuracy_status = 'failed'
+            OR precision_flagged = TRUE
+       )::int AS flagged,
+       COUNT(*) FILTER (
+         WHERE COALESCE(suggested_category, 'Uncategorised') = 'Uncategorised'
+       )::int AS uncategorised,
+       COUNT(*) FILTER (
+         WHERE is_skipped = FALSE
+           AND needs_review = FALSE
+           AND accuracy_status = 'passed'
+       )::int AS confirmed,
+       COUNT(*) FILTER (WHERE is_skipped = TRUE)::int AS skipped,
+       COUNT(*) FILTER (WHERE posted_segregation_id IS NOT NULL)::int AS posted,
+       COUNT(*) FILTER (
+         WHERE needs_review = TRUE
+           AND is_skipped = FALSE
+           AND posted_segregation_id IS NULL
+       )::int AS needs_review,
+       COUNT(*) FILTER (
+         WHERE duplicate_status = 'exact_statement_duplicate'
+       )::int AS duplicates,
+       COUNT(*) FILTER (
+         WHERE duplicate_status = 'potential_manual_duplicate'
+       )::int AS potential_manual_duplicates
+     FROM extracted_rows
+     WHERE user_id = $1
+       AND statement_file_id = ANY($2::uuid[])
+     GROUP BY statement_file_id;`,
+    [userId, ids]
+  );
+
+  for (const r of res.rows) {
+    countsById.set(r.statement_file_id, {
+      totalRows: Number(r.total_rows || 0),
+      flagged: Number(r.flagged || 0),
+      uncategorised: Number(r.uncategorised || 0),
+      confirmed: Number(r.confirmed || 0),
+      skipped: Number(r.skipped || 0),
+      posted: Number(r.posted || 0),
+      needsReview: Number(r.needs_review || 0),
+      duplicates: Number(r.duplicates || 0),
+      potentialManualDuplicates: Number(r.potential_manual_duplicates || 0),
+    });
+  }
+
+  return isArrayInput ? countsById : countsById.get(ids[0]) || emptyStatementRowCounts();
+}
+
 function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
   const safeRows = Array.isArray(rows) ? rows : [];
   const meta = metadata && typeof metadata === 'object' ? metadata : {};
@@ -217,6 +413,7 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
       rowIndex: Number.isInteger(rawRow.row_index) ? rawRow.row_index : idx,
       pageNumber: Number.isInteger(rawRow.page_number) && rawRow.page_number >= 1 ? rawRow.page_number : 1,
       txnDate,
+      txnTime: rawRow.txn_time ? String(rawRow.txn_time).slice(0, 16) : null,
       rawDateText: rawRow.raw_date_text ? String(rawRow.raw_date_text).slice(0, 64) : null,
       direction,
       amountPaise,
@@ -233,6 +430,7 @@ function evaluateStatementAccuracy({ rows = [], metadata = {} } = {}) {
       precisionFlagged,
       accuracyStatus,
       accuracyErrors: uniqueErrors,
+      flagReason: formatAccuracyFlagReason(uniqueErrors),
       extractionConfidence: rawRow.extraction_confidence || null,
     };
   });
@@ -705,5 +903,9 @@ module.exports = {
   isValidIsoDate,
   parseDecimalToPaise,
   paiseToDecimalString,
+  formatAccuracyFlagReason,
+  computeStatementReconciliationFields,
+  emptyStatementRowCounts,
+  getStatementRowCountsFromSql,
   evaluateStatementAccuracy,
 };

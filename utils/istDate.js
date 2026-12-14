@@ -195,6 +195,225 @@ function getMonthAndPreviousMonthBounds(year, month) {
   };
 }
 
+const MONTH_NAME_MAP = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
+
+function buildValidatedIsoDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+    return null;
+  }
+  if (year < 1900 || year > 2100 || month < 1 || month > 12) return null;
+  const maxDays = getDaysInCalendarMonth(year, month);
+  if (day < 1 || day > maxDays) return null;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * Extracts a 24-hour HH:mm time string from a date-time string or SMS/statement text.
+ * Converts ISO timestamps carrying explicit timezone offsets/Z into Asia/Kolkata wall clock time.
+ */
+function extractNormalizedTime(rawVal) {
+  if (rawVal === null || rawVal === undefined) return null;
+  const s = String(rawVal).trim();
+  if (!s) return null;
+
+  // ISO timestamp with explicit timezone offset or trailing Z
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const dt = new Date(s);
+    if (!Number.isNaN(dt.getTime())) {
+      return getIstCurrentTimeString(dt);
+    }
+  }
+
+  // 12-hour clock e.g. "2:35 PM", "02:35:10 pm"
+  const m12 = /(?:^|[\s,T])(0?[1-9]|1[0-2]):([0-5]\d)(?::[0-5]\d)?\s*(AM|PM)\b/i.exec(s);
+  if (m12) {
+    let hour = parseInt(m12[1], 10);
+    const minute = m12[2];
+    const meridiem = m12[3].toUpperCase();
+    if (meridiem === 'PM' && hour < 12) hour += 12;
+    if (meridiem === 'AM' && hour === 12) hour = 0;
+    return `${String(hour).padStart(2, '0')}:${minute}`;
+  }
+
+  // 24-hour clock e.g. "14:35:10" or "09:15"
+  const m24 = /(?:^|[\s,T])([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?=$|[\s,;Z+-])/.exec(s);
+  if (m24) {
+    const hour = parseInt(m24[1], 10);
+    return `${String(hour).padStart(2, '0')}:${m24[2]}`;
+  }
+
+  return null;
+}
+
+/**
+ * Parses and normalizes user-supplied, SMS, or bank statement date strings into strict YYYY-MM-DD (IST).
+ * Never substitutes today's upload date when a non-empty date fails validation.
+ *
+ * @param {string|Date} rawDate
+ * @param {object} [options]
+ * @returns {{ valid: boolean, date: string|null, reason?: string, isDefault?: boolean }}
+ */
+function normalizeCalendarDateInput(rawDate, options = {}) {
+  const refNow = options.now || new Date();
+  const todayStr = getIstTodayString(refNow);
+
+  if (rawDate === null || rawDate === undefined || (typeof rawDate === 'string' && rawDate.trim() === '')) {
+    return { valid: true, date: todayStr, isDefault: true };
+  }
+
+  if (rawDate instanceof Date) {
+    if (Number.isNaN(rawDate.getTime())) {
+      return { valid: false, date: null, reason: 'Invalid Date object.' };
+    }
+    return { valid: true, date: getIstTodayString(rawDate) };
+  }
+
+  if (typeof rawDate !== 'string') {
+    return { valid: false, date: null, reason: 'Date must be a string.' };
+  }
+
+  const trimmed = rawDate.trim();
+  const lower = trimmed.toLowerCase();
+
+  if (lower === 'today' || lower === 'innikku' || lower === 'aaj') {
+    return { valid: true, date: todayStr };
+  }
+  if (lower === 'yesterday' || lower === 'nethu' || lower === 'kal') {
+    return { valid: true, date: addCalendarDays(todayStr, -1) };
+  }
+
+  // ISO timestamp with explicit timezone offset / Z -> convert to IST calendar date
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    const dt = new Date(trimmed);
+    if (!Number.isNaN(dt.getTime())) {
+      return { valid: true, date: getIstTodayString(dt) };
+    }
+  }
+
+  // Strip optional trailing time portion for wall-clock date strings
+  const dateOnly = trimmed
+    .replace(/(?:[T\s]+(?:\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*(?:AM|PM))?))$/i, '')
+    .trim();
+
+  // YYYY-MM-DD or YYYY/MM/DD
+  let m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(dateOnly);
+  if (m) {
+    const year = parseInt(m[1], 10);
+    const month = parseInt(m[2], 10);
+    const day = parseInt(m[3], 10);
+    const iso = buildValidatedIsoDate(year, month, day);
+    if (!iso) {
+      return {
+        valid: false,
+        date: null,
+        reason: `Invalid calendar date "${rawDate}".`,
+      };
+    }
+    return { valid: true, date: iso };
+  }
+
+  // DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY
+  m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(dateOnly);
+  if (m) {
+    const iso = buildValidatedIsoDate(parseInt(m[3], 10), parseInt(m[2], 10), parseInt(m[1], 10));
+    if (!iso) {
+      return { valid: false, date: null, reason: `Invalid calendar date "${rawDate}".` };
+    }
+    return { valid: true, date: iso };
+  }
+
+  // DD/MM/YY, DD-MM-YY, DD.MM.YY
+  m = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2})$/.exec(dateOnly);
+  if (m) {
+    const yy = parseInt(m[3], 10);
+    const fullYear = yy >= 70 ? 1900 + yy : 2000 + yy;
+    const iso = buildValidatedIsoDate(fullYear, parseInt(m[2], 10), parseInt(m[1], 10));
+    if (!iso) {
+      return { valid: false, date: null, reason: `Invalid calendar date "${rawDate}".` };
+    }
+    return { valid: true, date: iso };
+  }
+
+  // DD MMM YYYY or DD-MMM-YYYY or DD-MMM-YY
+  m = /^(\d{1,2})[\s-]+([A-Za-z]{3,9})[\s,-]+(\d{2,4})$/.exec(dateOnly);
+  if (m) {
+    const mo = MONTH_NAME_MAP[m[2].toLowerCase()];
+    let yr = parseInt(m[3], 10);
+    if (yr < 100) yr = yr >= 70 ? 1900 + yr : 2000 + yr;
+    if (mo) {
+      const iso = buildValidatedIsoDate(yr, mo, parseInt(m[1], 10));
+      if (!iso) {
+        return { valid: false, date: null, reason: `Invalid calendar date "${rawDate}".` };
+      }
+      return { valid: true, date: iso };
+    }
+  }
+
+  // MMM DD, YYYY
+  m = /^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})$/.exec(dateOnly);
+  if (m) {
+    const mo = MONTH_NAME_MAP[m[1].toLowerCase()];
+    if (mo) {
+      const iso = buildValidatedIsoDate(parseInt(m[3], 10), mo, parseInt(m[2], 10));
+      if (!iso) {
+        return { valid: false, date: null, reason: `Invalid calendar date "${rawDate}".` };
+      }
+      return { valid: true, date: iso };
+    }
+  }
+
+  // Yearless dates: DD MMM / DD-MMM or DD/MM / DD-MM (infer year from period or current IST year)
+  const fallbackYear = Number(options.fallbackYear) || parseInt(todayStr.slice(0, 4), 10);
+  const inferYearForMonthDay = (mo, day) => {
+    const pStart = options.periodStart;
+    const pEnd = options.periodEnd;
+    if (pStart && pEnd) {
+      const startYear = parseInt(pStart.slice(0, 4), 10);
+      const endYear = parseInt(pEnd.slice(0, 4), 10);
+      for (let yr = startYear; yr <= endYear; yr++) {
+        const candidate = buildValidatedIsoDate(yr, mo, day);
+        if (candidate && candidate >= pStart && candidate <= pEnd) {
+          return candidate;
+        }
+      }
+      return buildValidatedIsoDate(endYear, mo, day);
+    }
+    return buildValidatedIsoDate(fallbackYear, mo, day);
+  };
+
+  m = /^(\d{1,2})[\s-]+([A-Za-z]{3,9})$/.exec(dateOnly);
+  if (m) {
+    const mo = MONTH_NAME_MAP[m[2].toLowerCase()];
+    if (mo) {
+      const iso = inferYearForMonthDay(mo, parseInt(m[1], 10));
+      if (!iso) return { valid: false, date: null, reason: `Invalid calendar date "${rawDate}".` };
+      return { valid: true, date: iso };
+    }
+  }
+
+  m = /^(\d{1,2})[-/](\d{1,2})$/.exec(dateOnly);
+  if (m) {
+    const iso = inferYearForMonthDay(parseInt(m[2], 10), parseInt(m[1], 10));
+    if (!iso) return { valid: false, date: null, reason: `Invalid calendar date "${rawDate}".` };
+    return { valid: true, date: iso };
+  }
+
+  return { valid: false, date: null, reason: `Invalid format "${rawDate}". Expected YYYY-MM-DD.` };
+}
+
 module.exports = {
   IST_TIMEZONE,
   getIstTodayString,
@@ -206,4 +425,6 @@ module.exports = {
   getDaysInCalendarMonth,
   getCalendarDaysInclusive,
   getMonthAndPreviousMonthBounds,
+  extractNormalizedTime,
+  normalizeCalendarDateInput,
 };

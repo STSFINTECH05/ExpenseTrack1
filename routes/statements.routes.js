@@ -495,11 +495,16 @@ function createStatementsRouter({ uploadMaxPerWindow = 40, actionMaxPerWindow = 
     }
   });
 
-  // POST /api/statements/:id/undo (Phase 4B - Confirmed atomic undo by import_job_id)
-  router.post('/:id/undo', actionLimiter, async (req, res) => {
+  // POST /api/statements/:id/undo & POST /api/statements/:id/undo-import
+  router.post(['/:id/undo', '/:id/undo-import'], actionLimiter, async (req, res) => {
     try {
+      const isAlias = req.path.endsWith('/undo-import');
+      const confirm =
+        isAlias && req.body?.confirm === undefined
+          ? true
+          : req.body?.confirm === true;
       const result = await undoStatementImportForUser(req.user.id, req.params.id, {
-        confirm: req.body?.confirm === true,
+        confirm,
         importJobId: req.body?.importJobId || null,
       });
       return res.status(200).json({

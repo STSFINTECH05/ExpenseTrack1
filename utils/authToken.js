@@ -14,12 +14,16 @@ function signAuthToken(user) {
   if (!user || !user.id) {
     throw new Error('Cannot sign auth token without a valid user id.');
   }
+  const isDemo = Boolean(user.isDemo || user.role === 'demo');
+  const readOnly = Boolean(user.readOnly || isDemo);
   return jwt.sign(
     {
       id: user.id,
       userId: user.id,
       email: user.email,
       role: user.role || 'finance_member',
+      isDemo,
+      readOnly,
     },
     getJwtSecret(),
     { expiresIn: JWT_EXPIRES_IN }

@@ -19,7 +19,13 @@ const {
   isStorageConfigured,
   purgeExpiredStatementFiles,
 } = require('./services/statementStorage.service');
-const { getIstTodayString, getIstCurrentTimeString, formatCalendarDate } = require('./utils/istDate');
+const {
+  getIstTodayString,
+  getIstCurrentTimeString,
+  formatCalendarDate,
+  extractNormalizedTime,
+  normalizeCalendarDateInput,
+} = require('./utils/istDate');
 const { LINKED_REFUNDS_CTE } = require('./utils/ledgerTotals');
 const whatsappRoutes = require('./routes/whatsapp.routes');
 
@@ -564,8 +570,17 @@ app.post(['/api/segregation', '/api/finance-records'], authenticate, async (req,
       });
     }
 
-    const cleanDate = date || getIstTodayString();
-    const cleanTime = time || getIstCurrentTimeString();
+    const dateCheck = normalizeCalendarDateInput(date);
+    if (!dateCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        message: 'Validation failed',
+        errors: [dateCheck.reason || 'Invalid transaction date.'],
+      });
+    }
+
+    const cleanDate = dateCheck.date;
+    const cleanTime = extractNormalizedTime(time) || (typeof time === 'string' && time.trim() ? time.trim().slice(0, 50) : null) || extractNormalizedTime(date) || getIstCurrentTimeString();
     const cleanDescription = typeof description === 'string' ? description.trim() : String(description ?? '').trim();
     const cleanSchedule = typeof schedule === 'string' && schedule.trim() ? schedule.trim() : 'One-time';
     const cleanWallet =
@@ -685,8 +700,16 @@ app.put(['/api/segregation/:id', '/api/finance-records/:id'], authenticate, asyn
       });
     }
 
-    const cleanDate = date || getIstTodayString();
-    const cleanTime = time || getIstCurrentTimeString();
+    const dateCheck = normalizeCalendarDateInput(date);
+    if (!dateCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        message: dateCheck.reason || 'Invalid transaction date.',
+      });
+    }
+
+    const cleanDate = dateCheck.date;
+    const cleanTime = extractNormalizedTime(time) || (typeof time === 'string' && time.trim() ? time.trim().slice(0, 50) : null) || extractNormalizedTime(date) || getIstCurrentTimeString();
     const cleanDescription = typeof description === 'string' ? description.trim() : String(description ?? '').trim();
     const cleanSchedule = typeof schedule === 'string' && schedule.trim() ? schedule.trim() : 'One-time';
     const cleanWallet =

@@ -1,4 +1,6 @@
+const crypto = require('crypto');
 const express = require('express');
+const bcrypt = require('bcryptjs');
 const argon2 = require('argon2');
 const { rateLimit } = require('express-rate-limit');
 const { z } = require('zod');
@@ -9,6 +11,34 @@ const { cookieName, getClearCookieOptions } = require('../config/session');
 const { signAuthToken } = require('../utils/authToken');
 
 const router = express.Router();
+const BCRYPT_SALT_ROUNDS = 12;
+const DEMO_USER_EMAIL = 'demo@stsfintech.in';
+
+function isBcryptHash(hash) {
+  return (
+    typeof hash === 'string' &&
+    (hash.startsWith('$2a$') || hash.startsWith('$2b$') || hash.startsWith('$2y$'))
+  );
+}
+
+async function verifyPasswordAgainstHash(plainPassword, storedHash) {
+  if (typeof storedHash !== 'string' || !storedHash) {
+    return { valid: false, needsRehash: false };
+  }
+  try {
+    if (isBcryptHash(storedHash)) {
+      const ok = await bcrypt.compare(plainPassword, storedHash);
+      return { valid: ok, needsRehash: false };
+    }
+    if (storedHash.startsWith('$argon2')) {
+      const ok = await argon2.verify(storedHash, plainPassword);
+      return { valid: ok, needsRehash: ok };
+    }
+  } catch {
+    return { valid: false, needsRehash: false };
+  }
+  return { valid: false, needsRehash: false };
+}
 
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -115,10 +145,7 @@ router.post('/register', registerLimiter, async (req, res, next) => {
     const name = parsed.data.name;
     const email = parsed.data.email.trim().toLowerCase();
 
-    const passwordHash = await argon2.hash(
-      parsed.data.password,
-      { type: argon2.argon2id }
-    );
+    const passwordHash = await bcrypt.hash(parsed.data.password, BCRYPT_SALT_ROUNDS);
 
     const result = await pool.query(
       `INSERT INTO users (name, full_name, email, password_hash)
@@ -187,14 +214,10 @@ router.post('/login', loginLimiter, async (req, res, next) => {
       });
     }
 
-    let isPasswordValid = false;
-    try {
-      if (typeof user.password_hash === 'string' && user.password_hash.startsWith('$argon2')) {
-        isPasswordValid = await argon2.verify(user.password_hash, parsed.data.password);
-      }
-    } catch (e) {
-      isPasswordValid = false;
-    }
+    const { valid: isPasswordValid, needsRehash } = await verifyPasswordAgainstHash(
+      parsed.data.password,
+      user.password_hash
+    );
 
     if (!isPasswordValid) {
       return res.status(401).json({
@@ -203,9 +226,20 @@ router.post('/login', loginLimiter, async (req, res, next) => {
       });
     }
 
+    if (needsRehash) {
+      const upgradedHash = await bcrypt.hash(parsed.data.password, BCRYPT_SALT_ROUNDS);
+      await pool.query(
+        `UPDATE users SET password_hash = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+        [upgradedHash, user.id]
+      );
+    }
+
+    const isDemo = user.role === 'demo' || email === DEMO_USER_EMAIL;
+
     await regenerateSession(req);
 
     req.session.userId = user.id;
+    req.session.isDemo = isDemo;
     req.session.csrfToken = createCsrfToken();
 
     await saveSession(req);
@@ -215,6 +249,7 @@ router.post('/login', loginLimiter, async (req, res, next) => {
       name: user.name,
       email: user.email,
       role: user.role,
+      ...(isDemo ? { isDemo: true, readOnly: true } : {}),
     };
 
     const token = signAuthToken(safeUser);
@@ -223,6 +258,100 @@ router.post('/login', loginLimiter, async (req, res, next) => {
       success: true,
       message: 'Login successful.',
       user: safeUser,
+      token,
+      csrfToken: req.session.csrfToken,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Sandboxed read-only Demo / Quick Preview login
+router.post('/demo', loginLimiter, async (req, res, next) => {
+  try {
+    let existingRes = await pool.query(
+      `SELECT id, name, email, role, is_active
+       FROM users
+       WHERE LOWER(email) = $1
+       LIMIT 1;`,
+      [DEMO_USER_EMAIL]
+    );
+
+    let demoUser = existingRes.rows[0];
+    if (!demoUser) {
+      const randomSecret = crypto.randomBytes(32).toString('hex');
+      const demoPasswordHash = await bcrypt.hash(randomSecret, BCRYPT_SALT_ROUNDS);
+      const inserted = await pool.query(
+        `INSERT INTO users (name, full_name, email, password_hash, role, is_active)
+         VALUES ('Demo Preview User', 'Demo Preview User', $1, $2, 'demo', TRUE)
+         ON CONFLICT (LOWER(email)) DO UPDATE
+           SET role = 'demo',
+               is_active = TRUE,
+               updated_at = CURRENT_TIMESTAMP
+         RETURNING id, name, email, role, is_active;`,
+        [DEMO_USER_EMAIL, demoPasswordHash]
+      );
+      demoUser = inserted.rows[0];
+    } else if (demoUser.role !== 'demo' || demoUser.is_active !== true) {
+      const updated = await pool.query(
+        `UPDATE users
+         SET role = 'demo',
+             is_active = TRUE,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1
+         RETURNING id, name, email, role, is_active;`,
+        [demoUser.id]
+      );
+      demoUser = updated.rows[0];
+    }
+
+    // Seed isolated sample preview records only for the sandboxed demo user if empty
+    const segCountRes = await pool.query(
+      `SELECT COUNT(*)::int AS c FROM segregation WHERE user_id = $1;`,
+      [demoUser.id]
+    );
+    if ((segCountRes.rows[0]?.c || 0) === 0) {
+      await pool.query(
+        `INSERT INTO wallets (name, type, balance, description, user_id)
+         VALUES ('Demo Primary Bank', 'bank', 75000.00, 'Read-only demo account', $1);`,
+        [demoUser.id]
+      ).catch(() => {});
+      await pool.query(
+        `INSERT INTO segregation (
+           type, flow_type, flow_nature, name, description,
+           date, schedule, category, associated_wallet, amount, user_id, source_type
+         )
+         VALUES
+           ('fixed_income', 'income', 'fixed', 'Monthly Salary (Demo)', 'Sample fixed salary', CURRENT_DATE - INTERVAL '5 days', 'Monthly', 'Payroll & Salaries', 'Demo Primary Bank', 85000.00, $1, 'manual'),
+           ('fixed_expense', 'expense', 'fixed', 'Apartment Rent (Demo)', 'Sample monthly rent', CURRENT_DATE - INTERVAL '4 days', 'Monthly', 'House Rent', 'Demo Primary Bank', 22000.00, $1, 'manual'),
+           ('additional_expense', 'expense', 'additional', 'Groceries & Dining (Demo)', 'Sample daily spending', CURRENT_DATE - INTERVAL '1 day', 'One-time', 'Food & Dining', 'Demo Primary Bank', 2450.00, $1, 'manual');`,
+        [demoUser.id]
+      ).catch(() => {});
+    }
+
+    await regenerateSession(req);
+    req.session.userId = demoUser.id;
+    req.session.isDemo = true;
+    req.session.csrfToken = createCsrfToken();
+    await saveSession(req);
+
+    const safeDemoUser = {
+      id: demoUser.id,
+      name: demoUser.name || 'Demo Preview User',
+      email: demoUser.email,
+      role: 'demo',
+      isDemo: true,
+      readOnly: true,
+    };
+
+    const token = signAuthToken(safeDemoUser);
+
+    return res.status(200).json({
+      success: true,
+      isDemo: true,
+      readOnly: true,
+      message: 'Demo preview session started (read-only sandbox).',
+      user: safeDemoUser,
       token,
       csrfToken: req.session.csrfToken,
     });
@@ -281,14 +410,10 @@ router.post('/change-password', authenticate, passwordChangeLimiter, async (req,
       });
     }
 
-    let isCurrentValid = false;
-    try {
-      if (typeof user.password_hash === 'string' && user.password_hash.startsWith('$argon2')) {
-        isCurrentValid = await argon2.verify(user.password_hash, currentPassword);
-      }
-    } catch {
-      isCurrentValid = false;
-    }
+    const { valid: isCurrentValid } = await verifyPasswordAgainstHash(
+      currentPassword,
+      user.password_hash
+    );
 
     if (!isCurrentValid) {
       return res.status(401).json({
@@ -297,7 +422,7 @@ router.post('/change-password', authenticate, passwordChangeLimiter, async (req,
       });
     }
 
-    const newHash = await argon2.hash(newPassword, { type: argon2.argon2id });
+    const newHash = await bcrypt.hash(newPassword, BCRYPT_SALT_ROUNDS);
     await pool.query(
       `UPDATE users SET password_hash = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
       [newHash, req.user.id]
