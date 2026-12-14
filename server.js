@@ -167,6 +167,18 @@ const corsOptions = {
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
 
+/**
+ * GET /health & GET /api/health
+ * Instant, zero-DB health check registered right after CORS and before rate limiters/DB/session middleware
+ */
+app.get(['/health', '/api/health'], (req, res) => {
+  res.status(200).json({
+    ok: true,
+    status: 'ok',
+    timestamp: Date.now(),
+  });
+});
+
 // 2. Global API rate limiter configured AFTER CORS (skips preflight OPTIONS, health/warmup, and statement review/posting routes which use user-scoped limits)
 const globalApiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -210,21 +222,6 @@ app.use((req, res, next) => {
     req.cookies = parseCookieHeader(req.headers?.cookie);
   }
   next();
-});
-
-/**
- * GET /health & GET /api/health
- * Fast, zero-DB health check (registered before sessionMiddleware so cold-starts stay instant)
- */
-app.get(['/health', '/api/health'], (req, res) => {
-  res.status(200).json({
-    ok: true,
-    status: 'healthy',
-    company: COMPANY_NAME,
-    service: 'ExpenseTrack Backend API',
-    timestamp: new Date().toISOString(),
-    uptime: process.uptime(),
-  });
 });
 
 /**
@@ -290,21 +287,6 @@ app.use('/api/ai', aiRoutes);
 // Bank Accounts & Encrypted Statement Upload APIs (Phase 2)
 app.use('/api/bank-accounts', bankAccountsRouter);
 app.use('/api/statements', statementsRoutes);
-
-/**
- * GET /health & GET /api/health
- * Operational status and company metadata (Publicly accessible)
- */
-app.get(['/health', '/api/health'], (req, res) => {
-  res.status(200).json({
-    status: 'healthy',
-    company: COMPANY_NAME,
-    service: 'ExpenseTrack Backend API',
-    database: isDatabaseConfigured ? 'connected' : 'offline',
-    timestamp: new Date().toISOString(),
-    uptime: process.uptime(),
-  });
-});
 
 // WhatsApp QR & Reminder APIs
 app.use('/api/whatsapp', whatsappRoutes);
