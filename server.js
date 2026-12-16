@@ -283,6 +283,7 @@ app.use('/api/auth', authRoutes);
 
 // Split & Collect persistent group APIs
 app.use('/api/splits', splitsRoutes);
+app.use('/api/rewards', splitsRoutes.rewardsRouter);
 
 // AI Microservice internal proxy / connectivity APIs
 app.use('/api/ai/microservice', aiMicroserviceRoutes);
