@@ -10,10 +10,20 @@ const rewardsRouter = express.Router();
 
 const ALLOWED_VERIFIED_SOURCES = new Set([
   'receipt_photo',
+  'venue_photo',
   'upi_sms',
   'bank_statement',
   'manual',
 ]);
+
+const BILL_PROOF_SOURCES = new Set([
+  'receipt_photo',
+  'upi_sms',
+  'bank_statement',
+]);
+
+const VENUE_SELFIE_CAP_RUPEES = 3000;
+const MANUAL_CASH_ALLOWANCE_RATIO = 0.20;
 
 const TRIP_REWARD_MONTHLY_CAPS = {
   free: 100,
@@ -147,6 +157,116 @@ function isValidIsoDate(val) {
   return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim());
 }
 
+function normalizeExpenseDateKey(rawDate, fallbackCreatedAt) {
+  if (rawDate instanceof Date && !isNaN(rawDate.getTime())) {
+    return rawDate.toISOString().slice(0, 10);
+  }
+  const str = String(rawDate || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(str)) {
+    return str.slice(0, 10);
+  }
+  if (fallbackCreatedAt) {
+    const d = new Date(fallbackCreatedAt);
+    if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+  }
+  return '';
+}
+
+function computeVerifiedSpendBreakdown(expenses = []) {
+  let billProofSpend = 0;
+  let venueRawSpend = 0;
+  let manualRawSpend = 0;
+
+  for (const exp of expenses) {
+    const amt = parseFloat(exp?.amount) || 0;
+    if (amt <= 0) continue;
+    const src = String(exp?.verified_source || exp?.verifiedSource || 'manual').trim().toLowerCase();
+    if (BILL_PROOF_SOURCES.has(src)) {
+      billProofSpend += amt;
+    } else if (src === 'venue_photo') {
+      venueRawSpend += amt;
+    } else {
+      manualRawSpend += amt;
+    }
+  }
+
+  billProofSpend = Math.round(billProofSpend * 100) / 100;
+  venueRawSpend = Math.round(venueRawSpend * 100) / 100;
+  manualRawSpend = Math.round(manualRawSpend * 100) / 100;
+
+  const venueEligibleSpend = Math.min(venueRawSpend, VENUE_SELFIE_CAP_RUPEES);
+  const coreVerifiedSpend = Math.round((billProofSpend + venueEligibleSpend) * 100) / 100;
+  const maxManualAllowed = Math.round(coreVerifiedSpend * MANUAL_CASH_ALLOWANCE_RATIO * 100) / 100;
+  const manualCashAllowance = coreVerifiedSpend > 0 ? Math.min(manualRawSpend, maxManualAllowed) : 0;
+  const rewardEligibleSpend = Math.round((coreVerifiedSpend + manualCashAllowance) * 100) / 100;
+
+  return {
+    billProofSpend,
+    venueRawSpend,
+    venueEligibleSpend,
+    coreVerifiedSpend,
+    manualRawSpend,
+    maxManualAllowed,
+    manualCashAllowance,
+    rewardEligibleSpend,
+  };
+}
+
+function evaluateRule1Status(groupRow, members = [], expenses = [], ownerEmail = '', ownerPhone = '') {
+  const confirmedFriendsCount = countDistinctConfirmedFriends(
+    members,
+    groupRow?.owner_id,
+    ownerEmail,
+    ownerPhone
+  );
+
+  const createdAtMs = groupRow?.created_at ? new Date(groupRow.created_at).getTime() : NaN;
+  const hoursSinceCreated = Number.isFinite(createdAtMs)
+    ? Math.max(0, (Date.now() - createdAtMs) / 3600000)
+    : 0;
+  const hoursRemainingForFallback = Math.max(0, Math.ceil((48 - hoursSinceCreated) * 10) / 10);
+
+  const proofBills = (Array.isArray(expenses) ? expenses : []).filter((exp) => {
+    const src = String(exp?.verified_source || exp?.verifiedSource || 'manual').trim().toLowerCase();
+    return BILL_PROOF_SOURCES.has(src) && (parseFloat(exp?.amount) || 0) > 0;
+  });
+
+  const distinctDates = new Set();
+  const distinctMerchants = new Set();
+  for (const bill of proofBills) {
+    const dKey = normalizeExpenseDateKey(bill.expense_date || bill.date, bill.created_at || bill.createdAt);
+    const mKey = String(bill.merchant_name || bill.merchantName || bill.title || '')
+      .trim()
+      .toLowerCase();
+    if (dKey) distinctDates.add(dKey);
+    if (mKey) distinctMerchants.add(mKey);
+  }
+
+  const distinctProofBillsQualified =
+    proofBills.length >= 2 && (distinctDates.size >= 2 || distinctMerchants.size >= 2);
+  const fallback48hEligible = hoursSinceCreated >= 48 && distinctProofBillsQualified;
+  const rule1Passed = confirmedFriendsCount >= 2 || fallback48hEligible;
+  const rule1Path =
+    confirmedFriendsCount >= 2
+      ? 'friends_confirmed'
+      : fallback48hEligible
+        ? 'fallback_48h_bills'
+        : 'pending';
+
+  return {
+    confirmedFriendsCount,
+    hoursSinceCreated: Math.round(hoursSinceCreated * 10) / 10,
+    hoursRemainingForFallback,
+    distinctProofBillsCount: proofBills.length,
+    distinctDatesCount: distinctDates.size,
+    distinctMerchantsCount: distinctMerchants.size,
+    distinctProofBillsQualified,
+    fallback48hEligible,
+    rule1Passed,
+    rule1Path,
+  };
+}
+
 /**
  * Helper: Verify that the authenticated user has access to the specified split group.
  * User must be either the owner of the group OR an accepted member / co-organizer.
@@ -216,7 +336,7 @@ async function loadGroupDetailPayload(clientOrPool, groupRow, currentUserId, req
   const expensesResult = await clientOrPool.query(
     `SELECT e.id, e.title, e.amount, e.paid_by_member_id, e.paid_by_name, e.expense_date,
             e.created_at, e.created_by_user_id, e.receipt_image_url, e.receipt_hash,
-            e.verified_source, e.merchant_name
+            e.verified_source, e.merchant_name, e.receipt_purged_at
      FROM split_expenses e
      WHERE e.group_id = $1
      ORDER BY e.expense_date DESC, e.created_at DESC`,
@@ -237,12 +357,14 @@ async function loadGroupDetailPayload(clientOrPool, groupRow, currentUserId, req
     rawMembers.some((m) => m.user_id === currentUserId && m.role === 'co_organizer');
 
   const ownerMember = rawMembers.find((m) => m.role === 'owner');
-  const confirmedFriendsCount = countDistinctConfirmedFriends(
+  const rule1Status = evaluateRule1Status(
+    groupRow,
     rawMembers,
-    groupRow.owner_id,
+    expensesResult.rows,
     ownerUser.email || ownerMember?.email || '',
     ownerMember?.phone || ''
   );
+  const spendBreakdown = computeVerifiedSpendBreakdown(expensesResult.rows);
 
   const members = rawMembers.map((m) => {
     const otherFriends = rawMembers
@@ -290,17 +412,9 @@ async function loadGroupDetailPayload(clientOrPool, groupRow, currentUserId, req
 
   const memberNames = members.map((m) => m.name);
 
-  let verifiedOutlay = 0;
-  let manualOutlay = 0;
-
   const expenses = expensesResult.rows.map((e) => {
     const amt = parseFloat(e.amount) || 0;
     const vSource = e.verified_source || 'manual';
-    if (vSource !== 'manual') {
-      verifiedOutlay += amt;
-    } else {
-      manualOutlay += amt;
-    }
 
     return {
       id: e.id,
@@ -313,6 +427,7 @@ async function loadGroupDetailPayload(clientOrPool, groupRow, currentUserId, req
       createdByUserId: e.created_by_user_id,
       receiptImageUrl: e.receipt_image_url || null,
       receiptHash: e.receipt_hash || null,
+      receiptPurgedAt: e.receipt_purged_at || null,
       verifiedSource: vSource,
       merchantName: e.merchant_name || null,
       splitWith: memberNames,
@@ -345,10 +460,22 @@ async function loadGroupDetailPayload(clientOrPool, groupRow, currentUserId, req
     tripEndDate: groupRow.trip_end_date || null,
     createdAt: groupRow.created_at,
     updatedAt: groupRow.updated_at,
-    confirmedFriendsCount,
-    rule1Passed: confirmedFriendsCount >= 2,
-    verifiedOutlay: Math.round(verifiedOutlay * 100) / 100,
-    manualOutlay: Math.round(manualOutlay * 100) / 100,
+    confirmedFriendsCount: rule1Status.confirmedFriendsCount,
+    rule1Passed: rule1Status.rule1Passed,
+    rule1Path: rule1Status.rule1Path,
+    hoursSinceCreated: rule1Status.hoursSinceCreated,
+    hoursRemainingForFallback: rule1Status.hoursRemainingForFallback,
+    distinctProofBillsCount: rule1Status.distinctProofBillsCount,
+    distinctProofBillsQualified: rule1Status.distinctProofBillsQualified,
+    fallback48hEligible: rule1Status.fallback48hEligible,
+    verifiedOutlay: spendBreakdown.rewardEligibleSpend,
+    billProofSpend: spendBreakdown.billProofSpend,
+    venueRawSpend: spendBreakdown.venueRawSpend,
+    venueEligibleSpend: spendBreakdown.venueEligibleSpend,
+    coreVerifiedSpend: spendBreakdown.coreVerifiedSpend,
+    manualOutlay: spendBreakdown.manualRawSpend,
+    manualCashAllowance: spendBreakdown.manualCashAllowance,
+    rewardEligibleSpend: spendBreakdown.rewardEligibleSpend,
     participants: members,
     expenses,
     settlements,
@@ -433,6 +560,57 @@ async function areAllGroupBalancesSettled(client, groupId) {
 }
 
 /**
+ * Helper: Purge raw receipt/venue image URLs 30 days after trip settlement
+ * while preserving permanent SHA-256 receipt_hash for duplicate blocking.
+ */
+async function purgeExpiredReceiptImages(poolOrClient = pool) {
+  try {
+    const candidateGroupsRes = await poolOrClient.query(
+      `SELECT g.id, g.trip_end_date, MAX(ss.settled_at) AS last_settled_at
+       FROM split_groups g
+       JOIN split_expenses se ON se.group_id = g.id
+       LEFT JOIN split_settlements ss ON ss.group_id = g.id
+       WHERE se.receipt_image_url IS NOT NULL
+         AND se.receipt_purged_at IS NULL
+       GROUP BY g.id, g.trip_end_date
+       HAVING (
+         MAX(ss.settled_at) IS NOT NULL
+         AND MAX(ss.settled_at) <= (CURRENT_TIMESTAMP - INTERVAL '30 days')
+       ) OR (
+         MAX(ss.settled_at) IS NULL
+         AND g.trip_end_date IS NOT NULL
+         AND g.trip_end_date <= (CURRENT_DATE - INTERVAL '30 days')
+       )`
+    );
+
+    let purgedCount = 0;
+    for (const grp of candidateGroupsRes.rows) {
+      const settled = await areAllGroupBalancesSettled(poolOrClient, grp.id);
+      if (!settled) continue;
+
+      const updRes = await poolOrClient.query(
+        `UPDATE split_expenses
+         SET receipt_image_url = NULL,
+             receipt_purged_at = CURRENT_TIMESTAMP
+         WHERE group_id = $1
+           AND receipt_image_url IS NOT NULL
+           AND receipt_purged_at IS NULL`,
+        [grp.id]
+      );
+      purgedCount += updRes.rowCount || 0;
+    }
+
+    if (purgedCount > 0) {
+      console.log(`[STS FINTECH] Purged ${purgedCount} expired split receipt image(s) (30d post-settlement); hashes retained.`);
+    }
+    return purgedCount;
+  } catch (err) {
+    console.warn('[STS FINTECH] Split receipt cleanup warning:', err.message);
+    return 0;
+  }
+}
+
+/**
  * Helper: Release matured 7-day pending claims whose split group balances are settled
  */
 async function releaseEligiblePendingClaims(client, userId) {
@@ -444,7 +622,7 @@ async function releaseEligiblePendingClaims(client, userId) {
   );
 
   const maturedRes = await client.query(
-    `SELECT id, group_id, points_awarded
+    `SELECT id, group_id, points_awarded, immediate_points, held_points
      FROM trip_reward_claims
      WHERE user_id = $1
        AND status = 'pending'
@@ -464,7 +642,10 @@ async function releaseEligiblePendingClaims(client, userId) {
        WHERE id = $1`,
       [claim.id]
     );
-    releasedTotal += Number(claim.points_awarded) || 0;
+    const heldAmt = Number(claim.held_points) || 0;
+    const immAmt = Number(claim.immediate_points) || 0;
+    const fallbackAmt = heldAmt > 0 ? heldAmt : (immAmt === 0 ? (Number(claim.points_awarded) || 0) : 0);
+    releasedTotal += fallbackAmt;
   }
 
   if (releasedTotal > 0) {
@@ -499,8 +680,8 @@ async function getTripRewardSummaryForUser(client, userId, planTierInput = 'free
     ),
     client.query(
       `SELECT c.id, c.group_id, g.title AS group_title, c.claim_month, c.verified_spend,
-              c.points_awarded, c.plan_tier, c.status, c.trip_end_date, c.release_at,
-              c.released_at, c.created_at
+              c.points_awarded, c.immediate_points, c.held_points, c.plan_tier, c.status,
+              c.trip_end_date, c.release_at, c.released_at, c.created_at
        FROM trip_reward_claims c
        LEFT JOIN split_groups g ON g.id = c.group_id
        WHERE c.user_id = $1
@@ -536,6 +717,8 @@ async function getTripRewardSummaryForUser(client, userId, planTierInput = 'free
       claimMonth: c.claim_month,
       verifiedSpend: parseFloat(c.verified_spend) || 0,
       pointsAwarded: Number(c.points_awarded) || 0,
+      immediatePoints: Number(c.immediate_points) || 0,
+      heldPoints: Number(c.held_points) || 0,
       planTier: c.plan_tier,
       status: c.status,
       tripEndDate: c.trip_end_date,
@@ -1618,18 +1801,14 @@ const handleAddExpense = async (req, res) => {
 
     await client.query('BEGIN');
 
-    // Duplicate receipt hash guard within same ticket OR ±2-day overlapping date window
+    // Permanent SHA-256 duplicate receipt hash guard across all time (survives 30-day image purge)
     if (resolvedReceiptHash) {
       const dupReceiptRes = await client.query(
         `SELECT id, group_id
          FROM split_expenses
          WHERE receipt_hash = $1
-           AND (
-             group_id = $2
-             OR expense_date BETWEEN ($3::date - INTERVAL '2 days') AND ($3::date + INTERVAL '2 days')
-           )
          LIMIT 1`,
-        [resolvedReceiptHash, access.group.id, cleanDate]
+        [resolvedReceiptHash]
       );
 
       if (dupReceiptRes.rows.length > 0) {
@@ -2045,26 +2224,36 @@ const handleClaimTripReward = async (req, res) => {
 
     await releaseEligiblePendingClaims(client, req.user.id);
 
-    // Rule 1: >= 2 distinct confirmed invited friends
-    const membersRes = await client.query(
-      'SELECT id, user_id, email, phone, role, is_self, confirmed FROM split_group_members WHERE group_id = $1',
-      [access.group.id]
-    );
+    // Fetch members & expenses for Rule 1 (2-path) and Rule 3 (verified + venue selfie + 20% manual cash)
+    const [membersRes, expensesRes] = await Promise.all([
+      client.query(
+        'SELECT id, user_id, email, phone, role, is_self, confirmed FROM split_group_members WHERE group_id = $1',
+        [access.group.id]
+      ),
+      client.query(
+        'SELECT id, title, amount, expense_date, created_at, verified_source, merchant_name FROM split_expenses WHERE group_id = $1',
+        [access.group.id]
+      ),
+    ]);
+
     const ownerMember = membersRes.rows.find((m) => m.role === 'owner');
-    const confirmedFriendsCount = countDistinctConfirmedFriends(
+    const rule1Status = evaluateRule1Status(
+      access.group,
       membersRes.rows,
-      access.group.owner_id,
+      expensesRes.rows,
       access.group.owner_email || ownerMember?.email || '',
       ownerMember?.phone || ''
     );
 
-    if (confirmedFriendsCount < 2) {
+    if (!rule1Status.rule1Passed) {
       await client.query('ROLLBACK');
       return res.status(400).json({
         success: false,
         code: 'RULE_1_UNMET',
-        confirmedFriendsCount,
-        message: `At least 2 invited friends must confirm participation before claiming Trip Rewards (currently ${confirmedFriendsCount}/2).`,
+        confirmedFriendsCount: rule1Status.confirmedFriendsCount,
+        hoursRemainingForFallback: rule1Status.hoursRemainingForFallback,
+        distinctProofBillsCount: rule1Status.distinctProofBillsCount,
+        message: `At least 2 invited friends must confirm (currently ${rule1Status.confirmedFriendsCount}/2), OR log ≥2 distinct proof bills across different dates/merchants after 48h.`,
       });
     }
 
@@ -2078,18 +2267,10 @@ const handleClaimTripReward = async (req, res) => {
       });
     }
 
-    // Rule 3: Verified expenses only (verified_source !== 'manual') > ₹2,000
-    const spendRes = await client.query(
-      `SELECT
-         COALESCE(SUM(CASE WHEN verified_source <> 'manual' THEN amount ELSE 0 END), 0)::numeric AS verified_spend,
-         COALESCE(SUM(CASE WHEN verified_source = 'manual' THEN amount ELSE 0 END), 0)::numeric AS manual_spend
-       FROM split_expenses
-       WHERE group_id = $1`,
-      [access.group.id]
-    );
-
-    const verifiedSpend = parseFloat(spendRes.rows[0]?.verified_spend) || 0;
-    const manualSpend = parseFloat(spendRes.rows[0]?.manual_spend) || 0;
+    // Rule 3: Bill proofs + Group Venue Selfie (up to ₹3,000) + 20% Manual Cash allowance >= ₹2,000
+    const spendBreakdown = computeVerifiedSpendBreakdown(expensesRes.rows);
+    const verifiedSpend = spendBreakdown.rewardEligibleSpend;
+    const manualSpend = spendBreakdown.manualRawSpend;
 
     if (verifiedSpend < 2000) {
       await client.query('ROLLBACK');
@@ -2098,7 +2279,8 @@ const handleClaimTripReward = async (req, res) => {
         code: 'RULE_3_UNMET',
         verifiedSpend,
         manualSpend,
-        message: `Verified expenses (receipt photo, UPI SMS, or bank statement) must reach ₹2,000 to unlock Trip Rewards (verified: ₹${verifiedSpend}).`,
+        spendBreakdown,
+        message: `Eligible verified spend (bills + venue selfie ≤ ₹3,000 + 20% cash allowance) must reach ₹2,000 to unlock Trip Rewards (eligible: ₹${verifiedSpend}).`,
       });
     }
 
@@ -2145,6 +2327,11 @@ const handleClaimTripReward = async (req, res) => {
     }
 
     const pointsToCredit = Math.min(rawClaimable, monthlyRemaining);
+    const isInstantTier = planTier === 'gold' || planTier === 'elite';
+    const immediatePoints = isInstantTier ? pointsToCredit : Math.round(pointsToCredit * 0.30);
+    const heldPoints = Math.max(0, pointsToCredit - immediatePoints);
+    const claimStatus = heldPoints > 0 ? 'pending' : 'released';
+
     const tripEndDate = access.group.trip_end_date
       ? new Date(access.group.trip_end_date).toISOString().slice(0, 10)
       : access.group.created_at
@@ -2160,15 +2347,19 @@ const handleClaimTripReward = async (req, res) => {
 
     await client.query(
       `INSERT INTO trip_reward_claims
-         (user_id, group_id, claim_month, verified_spend, points_awarded, plan_tier, status, trip_end_date, release_at)
-       VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)`,
+         (user_id, group_id, claim_month, verified_spend, points_awarded, immediate_points, held_points,
+          plan_tier, status, trip_end_date, release_at, released_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, ${claimStatus === 'released' ? 'CURRENT_TIMESTAMP' : 'NULL'})`,
       [
         req.user.id,
         access.group.id,
         currentMonth,
         verifiedSpend,
         pointsToCredit,
+        immediatePoints,
+        heldPoints,
         planTier,
+        claimStatus,
         tripEndDate,
         releaseAt,
       ]
@@ -2176,25 +2367,34 @@ const handleClaimTripReward = async (req, res) => {
 
     await client.query(
       `INSERT INTO trip_reward_wallet (user_id, pending_points, available_points, total_claimed_points)
-       VALUES ($1, $2, 0, $2)
+       VALUES ($1, $2, $3, $4)
        ON CONFLICT (user_id) DO UPDATE
        SET pending_points = trip_reward_wallet.pending_points + EXCLUDED.pending_points,
+           available_points = trip_reward_wallet.available_points + EXCLUDED.available_points,
            total_claimed_points = trip_reward_wallet.total_claimed_points + EXCLUDED.total_claimed_points,
            updated_at = CURRENT_TIMESTAMP`,
-      [req.user.id, pointsToCredit]
+      [req.user.id, heldPoints, immediatePoints, pointsToCredit]
     );
 
     const summary = await getTripRewardSummaryForUser(client, req.user.id, planTier);
     await client.query('COMMIT');
 
+    const releaseMessage = isInstantTier
+      ? `+${pointsToCredit} pts released 100% immediately to Available Trip Points (${planTier.toUpperCase()} perk)!`
+      : `+${pointsToCredit} pts claimed: +${immediatePoints} pts (30%) released immediately, +${heldPoints} pts (70%) in 7-Day Settlement Hold until ${new Date(releaseAt).toLocaleDateString('en-IN')}.`;
+
     return res.status(201).json({
       success: true,
-      creditedTo: 'pending_points',
+      creditedTo: isInstantTier ? 'available_points' : 'split_30_70',
+      releaseMode: isInstantTier ? 'instant_100' : 'split_30_70',
       pointsAwarded: pointsToCredit,
+      immediatePoints,
+      heldPoints,
       verifiedSpend,
+      spendBreakdown,
       releaseAt,
       allBalancesSettled,
-      message: `+${pointsToCredit} pts credited to Pending (7-Day Settlement Hold). Unlocks on ${new Date(releaseAt).toLocaleDateString('en-IN')} once all group balances are settled.`,
+      message: releaseMessage,
       data: summary,
     });
   } catch (err) {
@@ -2215,3 +2415,4 @@ rewardsRouter.post('/claim-trip/:groupId(\\d+)', authenticate, handleClaimTripRe
 
 module.exports = router;
 module.exports.rewardsRouter = rewardsRouter;
+module.exports.purgeExpiredReceiptImages = purgeExpiredReceiptImages;

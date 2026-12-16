@@ -1307,6 +1307,16 @@ async function startServer() {
         if (typeof purgeTimer.unref === 'function') {
           purgeTimer.unref();
         }
+
+        if (typeof splitsRoutes.purgeExpiredReceiptImages === 'function') {
+          splitsRoutes.purgeExpiredReceiptImages(pool).catch(() => {});
+          const receiptPurgeTimer = setInterval(() => {
+            splitsRoutes.purgeExpiredReceiptImages(pool).catch(() => {});
+          }, 6 * 60 * 60 * 1000);
+          if (typeof receiptPurgeTimer.unref === 'function') {
+            receiptPurgeTimer.unref();
+          }
+        }
       }
     });
 
