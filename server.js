@@ -188,7 +188,7 @@ app.get(['/health', '/api/health'], (req, res) => {
 // 2. Global API rate limiter configured AFTER CORS (skips preflight OPTIONS, health/warmup, and statement review/posting routes which use user-scoped limits)
 const globalApiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 500,
+  limit: 1000,
   skip: (req) => {
     if (req.method === 'OPTIONS') return true;
     const reqPath = req.path || '';
@@ -196,6 +196,8 @@ const globalApiLimiter = rateLimit({
     return (
       reqPath === '/health' ||
       reqPath === '/warmup' ||
+      reqPath === '/api/health' ||
+      reqPath === '/api/warmup' ||
       reqPath === '/statements' ||
       reqPath.startsWith('/statements/') ||
       origUrl.startsWith('/api/health') ||
@@ -205,9 +207,17 @@ const globalApiLimiter = rateLimit({
   },
   standardHeaders: true,
   legacyHeaders: false,
-  message: {
-    success: false,
-    message: 'Too many requests. Please slow down and try again shortly.',
+  handler: (req, res, _next, options) => {
+    const origin = req.headers?.origin;
+    if (origin && isOriginAllowed(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin.replace(/\/+$/, ''));
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+    }
+    return res.status(options.statusCode || 429).json({
+      success: false,
+      message: 'Too many requests. Please slow down and try again shortly.',
+    });
   },
 });
 app.use('/api', globalApiLimiter);
